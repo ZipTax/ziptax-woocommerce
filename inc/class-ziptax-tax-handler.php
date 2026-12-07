@@ -1966,10 +1966,11 @@ class ZipTax_Tax_Handler {
 			// Round per line like the cart's apply_tic_rates() does
 			// (wc_round_tax_total). With "round tax at subtotal" off (the
 			// default) block checkout orders then match the cart exactly.
-			// With it on, an order mixing TIC and non-TIC items can differ
-			// from the cart by one cent: the cart applies its TIC delta to
-			// a subtotal-rounded total, while the order sums unrounded
-			// non-TIC lines and these rounded TIC lines and rounds once.
+			// With it on, the cart can differ from the order by a few cents
+			// when it has TIC items, growing with the number of TIC items:
+			// the cart applies its TIC delta to a subtotal-rounded total,
+			// while the order sums unrounded non-TIC lines and these
+			// rounded TIC lines and rounds once. The order is the correct tax.
 			$item->set_taxes( array(
 				'total'    => array_map( 'wc_round_tax_total', WC_Tax::calc_tax( $item->get_total(), $tic_rates, false ) ),
 				'subtotal' => array_map( 'wc_round_tax_total', WC_Tax::calc_tax( $item->get_subtotal(), $tic_rates, false ) ),
