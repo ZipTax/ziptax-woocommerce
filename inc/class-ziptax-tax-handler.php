@@ -31,7 +31,9 @@ class ZipTax_Tax_Handler {
 	/**
 	 * In-memory cache of all API rate lookups during this request.
 	 *
-	 * Keyed by cache key string, values are normalized API responses.
+	 * Keyed by cache key string, values are normalized API responses, or
+	 * false for a TIC lookup that failed earlier in this request (see
+	 * get_tax_rate()).
 	 *
 	 * @var array
 	 */
@@ -367,12 +369,23 @@ class ZipTax_Tax_Handler {
 	/**
 	 * Fetch the tax rate with three-tier caching (memory, session, transient).
 	 *
+	 * A failed TIC lookup (tic > 0) is remembered in memory for the rest of
+	 * the request only, so each TIC and address is attempted at most once
+	 * per request: the cart asks once per line on every calculation, and
+	 * order recalculation once per item. Failures are never stored in the
+	 * session or a transient, so the next request tries again.
+	 *
 	 * @param array $address
 	 * @param int   $tic
 	 * @return array|null Normalized API response or null on failure.
 	 */
 	private function get_tax_rate( array $address, $tic = 0 ) {
 		$cache_key = $this->build_cache_key( $address, $tic );
+
+		// TIC lookup that already failed in this request.
+		if ( array_key_exists( $cache_key, $this->rate_memory_cache ) && false === $this->rate_memory_cache[ $cache_key ] ) {
+			return null;
+		}
 
 		// In-memory cache (same page request) — works for both general and TIC lookups.
 		if ( isset( $this->rate_memory_cache[ $cache_key ] ) ) {
@@ -426,6 +439,10 @@ class ZipTax_Tax_Handler {
 
 		if ( is_wp_error( $result ) ) {
 			ZipTax_WooCommerce::log( 'API error: ' . $result->get_error_message(), 'error' );
+			if ( (int) $tic > 0 ) {
+				// Memory only: do not retry this TIC for the rest of the request.
+				$this->rate_memory_cache[ $cache_key ] = false;
+			}
 			return null;
 		}
 
