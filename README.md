@@ -65,6 +65,11 @@ Yes. The plugin declares full compatibility with WooCommerce High-Performance Or
 
 ## Changelog
 
+### 3.3.13
+
+- Fix: Orders recalculated outside the cart (the admin "Recalculate" button, orders created through the REST API or by other plugins, subscription renewals) now get the Zip Tax rate. Previously `WC_Abstract_Order::calculate_taxes()` produced 0% tax because the rate was only looked up during cart calculation. The plugin now resolves the rate on `woocommerce_order_before_calculate_taxes` for the order's tax address, following WooCommerce's "Calculate tax based on" setting (store base address and local pickup orders are skipped). Merchant Reduced rate / Zero rate / custom-class rows keep the same precedence as in the cart, shipping taxability follows the plugin setting, and products with a TIC code get their product-specific rate. The order's rate is kept separate from the cart's and only applies to tax lookups for the order's location.
+- Fix: Plugin-managed tax rate rows now store a ZIP+4 postcode returned by the API as `92618-1234` instead of `926181234`, and a 5-digit postcode as `92618`. Existing rows stored in the old 9-digit format are no longer reused and are removed by the daily cleanup once no order references them.
+
 ### 3.3.12
 
 - Fix: Merchant override rows stored with WooCommerce's postcode range syntax (e.g. `90210...90220`) now match the customer's location. Previously only exact and wildcard postcode entries matched during the override lookup.
