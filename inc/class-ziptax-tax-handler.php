@@ -107,18 +107,6 @@ class ZipTax_Tax_Handler {
 	private $order_context = null;
 
 	/**
-	 * Whether prefetch_rate() handled a cart calculation in this request.
-	 *
-	 * The Store API (block checkout) builds the order right after the cart
-	 * calculation in the same request; when it did, the order's rate
-	 * address follows the cart's rule exactly (no billing fallback), so
-	 * the order charges what the cart displayed.
-	 *
-	 * @var bool
-	 */
-	private $cart_calculated = false;
-
-	/**
 	 * Order meta flag set when the "address incomplete or not saved" order
 	 * note was added, and removed once a ZipTax rate applies to the order.
 	 *
@@ -892,8 +880,6 @@ class ZipTax_Tax_Handler {
 			return;
 		}
 
-		$this->cart_calculated = true;
-
 		$address = $this->get_customer_address( $customer );
 		$country = $address['country'] ?? '';
 
@@ -1503,10 +1489,10 @@ class ZipTax_Tax_Handler {
 	 * result as an order-scoped context with two separate addresses:
 	 *   - address:  the rate address (with street): the order's shipping
 	 *               address, or billing when the order has no shipping
-	 *               country and no cart was calculated in this request
-	 *               (get_order_rate_address_type()). Used for the API
-	 *               lookup and TIC lookups, so block checkout charges the
-	 *               rate the cart displayed.
+	 *               country and it is not the Store API draft order built
+	 *               from the cart (get_order_rate_address_type()). Used
+	 *               for the API lookup and TIC lookups, so block checkout
+	 *               charges the rate the cart displayed.
 	 *   - location: what WooCommerce passes to find_rates() for this order
 	 *               (get_order_tax_location()). Used only to match lookups
 	 *               to this context in inject_tax_rate() and
@@ -1727,23 +1713,42 @@ class ZipTax_Tax_Handler {
 	 * "shipping" when the order has a shipping country, otherwise
 	 * "billing".
 	 *
-	 * Exception: when a cart was calculated earlier in this request (the
-	 * Store API builds the order from the cart right after calculating
-	 * it), the cart's rule applies exactly. The cart uses the shipping
-	 * address only and has no billing fallback (get_customer_address()),
-	 * so the order uses "shipping" too, even if it is empty; with no
-	 * shipping country the order then gets no ZipTax rate, matching the
-	 * cart. Admin and REST recalculations keep the billing fallback for
-	 * orders without a shipping address.
+	 * Exception: the Store API (block checkout) draft order built from
+	 * the current cart (is_store_api_cart_order()) follows the cart's
+	 * rule exactly. The cart uses the shipping address only and has no
+	 * billing fallback (get_customer_address()), so that order uses
+	 * "shipping" even when it is empty; with no shipping country it then
+	 * gets no ZipTax rate, matching the cart. Every other order (admin,
+	 * REST, other plugins, order-pay for existing orders) keeps the
+	 * billing fallback.
 	 *
 	 * @param WC_Order $order Order.
 	 * @return string "shipping" or "billing".
 	 */
 	private function get_order_rate_address_type( $order ) {
-		if ( $order->get_shipping_country() || $this->cart_calculated ) {
+		if ( $order->get_shipping_country() || $this->is_store_api_cart_order( $order ) ) {
 			return 'shipping';
 		}
 		return 'billing';
+	}
+
+	/**
+	 * Whether the order is the Store API draft order built from the
+	 * current cart: the session's `store_api_draft_order` ID, or an order
+	 * created via "store-api" that is still in the `checkout-draft`
+	 * status (both set by WooCommerce's Store API since before 8.0).
+	 *
+	 * @param WC_Order $order Order.
+	 * @return bool
+	 */
+	private function is_store_api_cart_order( $order ) {
+		$order_id = (int) $order->get_id();
+
+		if ( $order_id && function_exists( 'WC' ) && WC()->session && (int) WC()->session->get( 'store_api_draft_order', 0 ) === $order_id ) {
+			return true;
+		}
+
+		return 'store-api' === $order->get_created_via() && $order->has_status( 'checkout-draft' );
 	}
 
 	/**
@@ -1959,9 +1964,12 @@ class ZipTax_Tax_Handler {
 			);
 
 			// Round per line like the cart's apply_tic_rates() does
-			// (wc_round_tax_total), so block checkout orders charge exactly
-			// what the cart displayed, whatever the "round tax at subtotal"
-			// setting.
+			// (wc_round_tax_total). With "round tax at subtotal" off (the
+			// default) block checkout orders then match the cart exactly.
+			// With it on, an order mixing TIC and non-TIC items can differ
+			// from the cart by one cent: the cart applies its TIC delta to
+			// a subtotal-rounded total, while the order sums unrounded
+			// non-TIC lines and these rounded TIC lines and rounds once.
 			$item->set_taxes( array(
 				'total'    => array_map( 'wc_round_tax_total', WC_Tax::calc_tax( $item->get_total(), $tic_rates, false ) ),
 				'subtotal' => array_map( 'wc_round_tax_total', WC_Tax::calc_tax( $item->get_subtotal(), $tic_rates, false ) ),
