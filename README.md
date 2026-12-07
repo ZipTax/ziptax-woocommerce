@@ -73,6 +73,7 @@ Yes. The plugin declares full compatibility with WooCommerce High-Performance Or
 - Change: When the admin "Recalculate" button is used on an order whose address is incomplete or not saved yet, the plugin skips the Zip Tax rate, logs a warning (visible without debug logging), and adds a private order note asking to save the order address and click Recalculate.
 - Fix: Plugin-managed tax rate rows now store a ZIP+4 postcode returned by the API as `92618-1234` instead of `926181234`, and a 5-digit postcode as `92618`. Existing rows stored in the old 9-digit format are no longer reused and are removed by the daily cleanup once no order references them.
 - Fix: Merchant rate rows scoped to a city with accented characters (for example Montréal or Española) now match, and plugin rate rows store such cities in WooCommerce's uppercase form.
+- Fix: Coupons applied or recalculated on admin orders now remove tax at the Zip Tax rate (the TIC rate for products with a TIC code) when prices are entered inclusive of tax. WooCommerce works out a coupon's tax before it recalculates the order's taxes, so the discount used the cart's rate or merchant-defined rates (often 0%) instead. The coupon's discount tax on these orders is now recorded at the Zip Tax rate as well.
 
 ### 3.3.12
 
