@@ -69,6 +69,7 @@ Yes. The plugin declares full compatibility with WooCommerce High-Performance Or
 * Fix: With "Round tax at subtotal level" on, the cart now shows the same TIC-adjusted tax and total as the order, including when prices are entered inclusive of tax, and classic checkout orders with TIC products now store the cart tax at the TIC rate instead of the general rate. Previously the cart could be off by a few cents when it contained products with TIC codes, and the gap grew with the number of TIC products.
 * Change: When the admin "Recalculate" button is used on an order whose address is incomplete or not saved yet, the plugin skips the Zip Tax rate, logs a warning, and adds a private order note asking to save the order address and click Recalculate.
 * Fix: Plugin-managed tax rate rows now store a ZIP+4 postcode returned by the API as `92618-1234` instead of `926181234`, and a 5-digit postcode as `92618`. Existing rows stored in the old 9-digit format are no longer reused and are removed by the daily cleanup once no order references them.
+* Fix: Merchant rate rows scoped to a city with accented characters (for example Montréal or Española) now match, and plugin rate rows store such cities in WooCommerce's uppercase form.
 
 = 3.3.12 =
 * Fix: Merchant override rows stored with WooCommerce's postcode range syntax (e.g. `90210...90220`) now match the customer's location. Previously only exact and wildcard postcode entries matched during the override lookup.
