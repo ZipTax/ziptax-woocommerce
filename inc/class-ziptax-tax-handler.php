@@ -168,8 +168,9 @@ class ZipTax_Tax_Handler {
 		// Inject our rate into WooCommerce's native tax lookup.
 		add_filter( 'woocommerce_find_rates', array( $this, 'inject_tax_rate' ), 10, 2 );
 
-		// Apply TIC-specific rates per cart item.
-		add_action( 'woocommerce_after_calculate_totals', array( $this, 'apply_tic_rates' ), 20 );
+		// Apply TIC-specific rates per cart item, inside WooCommerce's own
+		// cart calculation.
+		add_filter( 'woocommerce_cart_totals_get_item_tax_rates', array( $this, 'apply_tic_rates' ), 10, 3 );
 
 		// Order tax recalculation outside the cart (admin "Recalculate",
 		// REST / Store API / programmatic order creation): resolve the rate
@@ -1321,152 +1322,98 @@ class ZipTax_Tax_Handler {
 	}
 
 	// ------------------------------------------------------------------
-	// Hook: woocommerce_after_calculate_totals
+	// Hook: woocommerce_cart_totals_get_item_tax_rates
 	// ------------------------------------------------------------------
 
 	/**
-	 * Apply TIC-specific rates to individual cart items.
+	 * Swap in the TIC-specific rate for a cart item before WooCommerce
+	 * calculates its taxes.
 	 *
-	 * Only adjusts items for which Zip Tax actually supplied the rate —
-	 * i.e. items whose tax class is standard AND whose calculated line
-	 * tax was keyed by our injected rate ID. Items routed to a
-	 * merchant-defined rate (because the customer's location has a
-	 * user-configured Standard Rate, or because the product is in a
-	 * non-standard tax class) are left alone.
+	 * Filters the rates WC_Cart_Totals uses for one item, so WooCommerce
+	 * computes the item's subtotal, total and coupon taxes at the TIC rate
+	 * with its own rules: rounding per line or once at subtotal
+	 * (woocommerce_tax_round_at_subtotal), prices entered with or without
+	 * tax, and the cart contents tax, total tax and total built from them.
+	 * The cart then shows the same tax and total as the order path
+	 * (apply_order_item_tic_rate()), which block checkout charges.
 	 *
-	 * @param WC_Cart $cart
+	 * Only adjusts items for which Zip Tax actually supplied the rate:
+	 * taxable items in the standard tax class whose rates are keyed by our
+	 * injected rate ID. Items routed to a merchant-defined rate (a
+	 * location-matched override row, or a non-standard tax class) are left
+	 * alone. The TIC rate replaces the rate value under the same rate ID,
+	 * so line_tax_data stays keyed by our row. On API failure, or when the
+	 * TIC rate equals the general rate, the rates are returned unchanged.
+	 *
+	 * @param array   $item_tax_rates Rates WooCommerce found for the item, keyed by rate ID.
+	 * @param object  $item           WC_Cart_Totals item (product, tax_class, ...).
+	 * @param WC_Cart $cart           Cart being calculated.
+	 * @return array
 	 */
-	public function apply_tic_rates( $cart ) {
-		if ( self::$is_calculating ) {
-			return;
+	public function apply_tic_rates( $item_tax_rates, $item, $cart = null ) {
+		if ( self::$is_calculating || ! is_array( $item_tax_rates ) || ! is_object( $item ) ) {
+			return $item_tax_rates;
 		}
 
 		if ( null === $this->current_rate_id || null === $this->current_rate_data ) {
-			return;
+			return $item_tax_rates;
+		}
+
+		// Only rates keyed by our injected rate ID. If a merchant-defined
+		// rate won for this location, the rates are keyed by that rate ID
+		// and the item is left alone.
+		$rate_id = $this->current_rate_id;
+		if ( ! isset( $item_tax_rates[ $rate_id ] ) ) {
+			return $item_tax_rates;
+		}
+
+		$product = $item->product ?? null;
+		if ( ! $product instanceof WC_Product || ! $product->is_taxable() ) {
+			return $item_tax_rates;
+		}
+
+		// Non-standard tax classes use merchant-defined rates as-is.
+		$item_tax_class = $product->get_tax_class();
+		if ( '' !== $item_tax_class && 'standard' !== $item_tax_class ) {
+			return $item_tax_rates;
+		}
+
+		$tic = (int) $product->get_meta( '_ziptax_tic_code' );
+		if ( $tic <= 0 ) {
+			return $item_tax_rates;
 		}
 
 		$customer = WC()->customer;
 		if ( ! $customer ) {
-			return;
+			return $item_tax_rates;
 		}
 
-		$address    = $this->get_customer_address( $customer );
 		$sales_rate = (float) $this->current_rate_data['sales_tax_rate'];
-		$rate_id    = $this->current_rate_id;
-
-		// Collect TIC codes from cart items in the standard tax class only.
-		$has_tic = false;
-		foreach ( $cart->get_cart() as $cart_item ) {
-			$product = $cart_item['data'];
-			if ( ! $product || ! $product->is_taxable() ) {
-				continue;
-			}
-			$item_tax_class = $product->get_tax_class();
-			if ( '' !== $item_tax_class && 'standard' !== $item_tax_class ) {
-				continue;
-			}
-			$tic = (int) $product->get_meta( '_ziptax_tic_code' );
-			if ( $tic > 0 ) {
-				$has_tic = true;
-				break;
-			}
-		}
-
-		if ( ! $has_tic ) {
-			return;
-		}
-
-		ZipTax_WooCommerce::log( 'Applying TIC-specific rates.' );
 
 		self::$is_calculating = true;
 
 		try {
-			// Fetch TIC rates and adjust individual items.
-			$tax_adjustment = 0.0;
-			$tic_cache      = array(); // tic => rate|null
-
-			foreach ( $cart->get_cart() as $cart_key => $cart_item ) {
-				$product = $cart_item['data'];
-				if ( ! $product || ! $product->is_taxable() ) {
-					continue;
-				}
-
-				// Non-standard tax classes use merchant-defined rates as-is.
-				$item_tax_class = $product->get_tax_class();
-				if ( '' !== $item_tax_class && 'standard' !== $item_tax_class ) {
-					continue;
-				}
-
-				// Only adjust items whose tax was actually calculated against
-				// our injected rate. If a merchant-defined Standard Rate won
-				// for this location, $line_tax_data is keyed by that rate ID
-				// and we leave the item alone.
-				$line_total_data = $cart_item['line_tax_data']['total'] ?? array();
-				if ( ! isset( $line_total_data[ $rate_id ] ) ) {
-					continue;
-				}
-
-				$tic = (int) $product->get_meta( '_ziptax_tic_code' );
-				if ( $tic <= 0 ) {
-					continue;
-				}
-
-				// Fetch the TIC rate (cached per-TIC).
-				if ( ! array_key_exists( $tic, $tic_cache ) ) {
-					$tic_data = $this->get_tax_rate( $address, $tic );
-					if ( $tic_data && isset( $tic_data['product_tax_rate'] ) ) {
-						$tic_cache[ $tic ] = (float) $tic_data['product_tax_rate'];
-					} else {
-						$tic_cache[ $tic ] = null; // Use general rate.
-					}
-				}
-
-				$tic_rate = $tic_cache[ $tic ];
-				if ( null === $tic_rate || abs( $tic_rate - $sales_rate ) < 0.000001 ) {
-					continue; // Same as general rate, no adjustment needed.
-				}
-
-				ZipTax_WooCommerce::log( sprintf( 'TIC %d: adjusting rate from %.4f to %.4f', $tic, $sales_rate, $tic_rate ) );
-
-				$line_total    = (float) $cart_item['line_total'];
-				$line_subtotal = (float) $cart_item['line_subtotal'];
-
-				$old_tax     = wc_round_tax_total( $line_total * $sales_rate );
-				$new_tax     = wc_round_tax_total( $line_total * $tic_rate );
-				$new_sub_tax = wc_round_tax_total( $line_subtotal * $tic_rate );
-
-				$cart->cart_contents[ $cart_key ]['line_tax']          = $new_tax;
-				$cart->cart_contents[ $cart_key ]['line_subtotal_tax'] = $new_sub_tax;
-				$cart->cart_contents[ $cart_key ]['line_tax_data']     = array(
-					'total'    => array( $rate_id => $new_tax ),
-					'subtotal' => array( $rate_id => $new_sub_tax ),
-				);
-
-				$tax_adjustment += ( $new_tax - $old_tax );
+			// Cached per address and TIC by get_tax_rate().
+			$tic_data = $this->get_tax_rate( $this->get_customer_address( $customer ), $tic );
+			if ( ! $tic_data || ! isset( $tic_data['product_tax_rate'] ) ) {
+				return $item_tax_rates; // Use the general rate.
 			}
 
-			// If we adjusted any items, update the cart tax totals.
-			if ( abs( $tax_adjustment ) > 0.001 ) {
-				$cart_taxes = $cart->get_cart_contents_taxes();
-				if ( isset( $cart_taxes[ $rate_id ] ) ) {
-					$cart_taxes[ $rate_id ] += $tax_adjustment;
-				}
-				$cart->set_cart_contents_taxes( $cart_taxes );
-
-				// Adjust the total tax by the delta rather than recomputing from scratch.
-				$old_total_tax = (float) $cart->get_total_tax();
-				$cart->set_total_tax( wc_round_tax_total( $old_total_tax + $tax_adjustment ) );
-
-				// Adjust the cart total by the same delta so it stays consistent
-				// with WooCommerce's internal calculations (coupons, fees, etc.).
-				$old_total = (float) $cart->get_total( 'edit' );
-				$cart->set_total( max( 0, round( $old_total + $tax_adjustment, wc_get_price_decimals() ) ) );
-
-				ZipTax_WooCommerce::log( sprintf( 'TIC adjustment: %.2f', $tax_adjustment ) );
+			$tic_rate = (float) $tic_data['product_tax_rate'];
+			if ( abs( $tic_rate - $sales_rate ) < 0.000001 ) {
+				return $item_tax_rates; // Same as general rate, no adjustment needed.
 			}
+
+			ZipTax_WooCommerce::log( sprintf( 'TIC %d: adjusting rate from %.4f to %.4f', $tic, $sales_rate, $tic_rate ) );
+
+			$item_tax_rates[ $rate_id ]['rate'] = round( $tic_rate * 100, 4 );
+		} catch ( Throwable $e ) {
+			ZipTax_WooCommerce::log( sprintf( 'TIC %d: cart adjustment failed: %s', $tic, $e->getMessage() ), 'error' );
 		} finally {
 			self::$is_calculating = false;
 		}
+
+		return $item_tax_rates;
 	}
 
 	// ------------------------------------------------------------------
@@ -1894,8 +1841,10 @@ class ZipTax_Tax_Handler {
 	 * merchant row (override or class-specific) are left alone. When the
 	 * product has a TIC code and the API returns a different
 	 * product_tax_rate, the item's total and subtotal taxes are
-	 * recalculated at that rate with WC_Tax::calc_tax(), rounded per line
-	 * with wc_round_tax_total() like the cart, keyed by the same rate ID. update_taxes() then sums them into the order tax lines.
+	 * recalculated at that rate with WC_Tax::calc_tax(), keyed by the same
+	 * rate ID, and rounded the way WooCommerce rounds line taxes (see the
+	 * comment below). update_taxes() then sums them into the order tax
+	 * lines.
 	 *
 	 * On API failure the item keeps the general rate.
 	 *
@@ -1963,17 +1912,23 @@ class ZipTax_Tax_Handler {
 				),
 			);
 
-			// Round per line like the cart's apply_tic_rates() does
-			// (wc_round_tax_total). With "round tax at subtotal" off (the
-			// default) block checkout orders then match the cart exactly.
-			// With it on, the cart can differ from the order by a few cents
-			// when it has TIC items, growing with the number of TIC items:
-			// the cart applies its TIC delta to a subtotal-rounded total,
-			// while the order sums unrounded non-TIC lines and these
-			// rounded TIC lines and rounds once. The order is the correct tax.
+			$total_taxes    = WC_Tax::calc_tax( $item->get_total(), $tic_rates, false );
+			$subtotal_taxes = WC_Tax::calc_tax( $item->get_subtotal(), $tic_rates, false );
+
+			// Round like WooCommerce rounds line taxes, so block checkout
+			// orders match the cart (apply_tic_rates() has WooCommerce
+			// calculate TIC items at the TIC rate). With "round tax at
+			// subtotal" off (the default), each line is rounded, as
+			// update_taxes() does. With it on, line taxes stay unrounded
+			// and the order total is rounded once, like the cart.
+			if ( 'yes' !== get_option( 'woocommerce_tax_round_at_subtotal' ) ) {
+				$total_taxes    = array_map( 'wc_round_tax_total', $total_taxes );
+				$subtotal_taxes = array_map( 'wc_round_tax_total', $subtotal_taxes );
+			}
+
 			$item->set_taxes( array(
-				'total'    => array_map( 'wc_round_tax_total', WC_Tax::calc_tax( $item->get_total(), $tic_rates, false ) ),
-				'subtotal' => array_map( 'wc_round_tax_total', WC_Tax::calc_tax( $item->get_subtotal(), $tic_rates, false ) ),
+				'total'    => $total_taxes,
+				'subtotal' => $subtotal_taxes,
 			) );
 		} catch ( Throwable $e ) {
 			ZipTax_WooCommerce::log( sprintf( 'Order #%d TIC %d: adjustment failed: %s', $context['order_id'], $tic, $e->getMessage() ), 'error' );
