@@ -278,7 +278,7 @@ class ZipTax_Tax_Handler {
 	 * @return bool
 	 */
 	private function is_supported_country( $country ) {
-		return in_array( wc_strtoupper( $country ), array( 'US', 'CA' ), true );
+		return in_array( strtoupper( $country ), array( 'US', 'CA' ), true );
 	}
 
 	/**
@@ -511,7 +511,7 @@ class ZipTax_Tax_Handler {
 	private function format_postcode_for_storage( $postcode, $country ) {
 		$normalized = strtoupper( wc_normalize_postcode( wc_clean( (string) $postcode ) ) );
 
-		if ( ! in_array( wc_strtoupper( (string) $country ), array( 'US', 'PR' ), true ) ) {
+		if ( ! in_array( strtoupper( (string) $country ), array( 'US', 'PR' ), true ) ) {
 			return $normalized;
 		}
 
@@ -562,7 +562,7 @@ class ZipTax_Tax_Handler {
 		global $wpdb;
 
 		$rate_pct   = round( $rate * 100, 4 );
-		$city_upper = wc_strtoupper( wc_clean( $city ) );
+		$city_upper = strtoupper( wc_clean( $city ) );
 		$zip_upper  = $this->format_postcode_for_storage( $postcode, $country );
 		$ship_flag  = $shipping ? 1 : 0;
 
@@ -1063,9 +1063,9 @@ class ZipTax_Tax_Handler {
 	 * @return array|null Row data, or null when nothing matches.
 	 */
 	private function find_merchant_override( array $address ) {
-		$country  = wc_strtoupper( $address['country'] ?? '' );
-		$state    = wc_strtoupper( $address['state'] ?? '' );
-		$city     = wc_strtoupper( wc_clean( $address['city'] ?? '' ) );
+		$country  = strtoupper( $address['country'] ?? '' );
+		$state    = strtoupper( $address['state'] ?? '' );
+		$city     = strtoupper( wc_clean( $address['city'] ?? '' ) );
 		$postcode = strtoupper( wc_normalize_postcode( wc_clean( $address['postcode'] ?? '' ) ) );
 
 		$valid_postcodes = function_exists( 'wc_get_wildcard_postcodes' )
@@ -1826,7 +1826,7 @@ class ZipTax_Tax_Handler {
 			'city'      => (string) $order->{"get_{$type}_city"}(),
 			'state'     => (string) $order->{"get_{$type}_state"}(),
 			'postcode'  => (string) $order->{"get_{$type}_postcode"}(),
-			'country'   => wc_strtoupper( (string) $order->{"get_{$type}_country"}() ),
+			'country'   => strtoupper( (string) $order->{"get_{$type}_country"}() ),
 		);
 	}
 
