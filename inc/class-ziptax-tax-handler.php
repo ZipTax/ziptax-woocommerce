@@ -29,7 +29,7 @@ class ZipTax_Tax_Handler {
 	private $current_rate_data = null;
 
 	/**
-	 * In-memory cache of all API rate lookups during this request.
+	 * In-memory cache of API rate lookups for the life of the PHP process.
 	 *
 	 * Keyed by cache key string, values are normalized API responses, or
 	 * the time (microtime( true )) a TIC lookup failed, which counts for
@@ -386,7 +386,9 @@ class ZipTax_Tax_Handler {
 	 * Whether a lookup for this cache key failed less than
 	 * FAILED_LOOKUP_TTL seconds ago.
 	 *
-	 * An expired failure marker is dropped, so the caller retries.
+	 * An expired failure marker is dropped, so the caller retries. A marker
+	 * in the future (the wall clock stepped backwards after the failure)
+	 * also counts as expired, so it can never outlive the TTL.
 	 *
 	 * @param string $cache_key Key from build_cache_key().
 	 * @return bool
@@ -396,8 +398,8 @@ class ZipTax_Tax_Handler {
 			return false;
 		}
 
-		$failed_at = (float) $this->rate_memory_cache[ $cache_key ];
-		if ( microtime( true ) - $failed_at < self::FAILED_LOOKUP_TTL ) {
+		$age = microtime( true ) - (float) $this->rate_memory_cache[ $cache_key ];
+		if ( $age >= 0 && $age < self::FAILED_LOOKUP_TTL ) {
 			return true;
 		}
 
@@ -439,7 +441,7 @@ class ZipTax_Tax_Handler {
 			return null;
 		}
 
-		// In-memory cache (same page request) — works for both general and TIC lookups.
+		// In-memory cache (life of the PHP process) — works for both general and TIC lookups.
 		if ( isset( $this->rate_memory_cache[ $cache_key ] ) && is_array( $this->rate_memory_cache[ $cache_key ] ) ) {
 			ZipTax_WooCommerce::log( 'Using in-memory cached rate.' );
 			return $this->rate_memory_cache[ $cache_key ];
