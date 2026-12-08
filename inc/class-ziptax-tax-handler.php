@@ -32,8 +32,8 @@ class ZipTax_Tax_Handler {
 	 * In-memory cache of API rate lookups for the life of the PHP process.
 	 *
 	 * Keyed by cache key string, values are normalized API responses, or
-	 * the time (microtime( true )) a TIC lookup failed, which counts for
-	 * FAILED_LOOKUP_TTL seconds (see is_recent_failure()).
+	 * the time (microtime( true )) a general or TIC lookup failed, which
+	 * counts for FAILED_LOOKUP_TTL seconds (see is_recent_failure()).
 	 *
 	 * The handler is a singleton, so this lives for the whole PHP process:
 	 * one page request, or a whole REST batch, Action Scheduler run or
@@ -93,9 +93,11 @@ class ZipTax_Tax_Handler {
 	 * Stored separately from the cart state above. Order lookups at this
 	 * context's location use it; any other lookup (including order lookups
 	 * when the context was skipped or does not match) falls back to the
-	 * cart state, as before 3.3.13. Set in prepare_order_rate() and
+	 * cart state, as before 3.3.13. Set in prepare_order_rate() (also
+	 * called from prepare_coupon_order_rate()) and
 	 * cleared at the start of every order tax calculation, when a
-	 * different order starts calculating totals, after order totals are
+	 * different order (or, for a coupon-built context, any order) starts
+	 * calculating totals, after order totals are
 	 * calculated, and at the start of every cart calculation. Keys:
 	 *   - rate_data         (array)      normalized general API response
 	 *   - rate_id           (int|null)   plugin rate row ID, null at 0%
@@ -107,6 +109,12 @@ class ZipTax_Tax_Handler {
 	 *   - address           (array)      rate address (shipping, else billing)
 	 *                                    used for the API and TIC lookups
 	 *   - order_id          (int)        order ID, for logging
+	 *   - coupon_discounts  (bool)       only while WooCommerce re-applies the
+	 *                                    order's coupons, see
+	 *                                    prepare_coupon_order_rate()
+	 *   - coupon_item       (WC_Order_Item_Product|null) line item whose tax
+	 *                                    class WooCommerce read last in that
+	 *                                    window, see track_coupon_item()
 	 *
 	 * @var array|null
 	 */
@@ -199,6 +207,13 @@ class ZipTax_Tax_Handler {
 		add_action( 'woocommerce_order_after_calculate_totals', array( $this, 'clear_order_context' ), 10, 0 );
 		add_action( 'woocommerce_order_before_calculate_totals', array( $this, 'maybe_clear_order_context' ), 10, 2 );
 		add_action( 'woocommerce_before_calculate_totals', array( $this, 'clear_order_context' ), 1, 0 );
+
+		// Coupons applied or recalculated on an order (apply_coupon(),
+		// recalculate_coupons(), remove_coupon()): WooCommerce backs tax out
+		// of the discounts before calculate_taxes() runs, so resolve the
+		// order rate first and track which line item each lookup is for.
+		add_filter( 'woocommerce_order_recalculate_coupons_coupon_object', array( $this, 'prepare_coupon_order_rate' ), 10, 4 );
+		add_filter( 'woocommerce_order_item_get_tax_class', array( $this, 'track_coupon_item' ), 10, 2 );
 
 		// Force a fresh cart recalculation on cart and checkout page loads
 		// and when the customer saves a new address. WooCommerce can serve
@@ -421,13 +436,14 @@ class ZipTax_Tax_Handler {
 	/**
 	 * Fetch the tax rate with three-tier caching (memory, session, transient).
 	 *
-	 * A failed TIC lookup (tic > 0) is remembered in memory for
-	 * FAILED_LOOKUP_TTL seconds (remember_failure()), so a failing TIC and
-	 * address is attempted at most once in that window: the cart asks once
-	 * per line on every calculation, and order recalculation once per item.
-	 * After the window the lookup is retried, so a long-running process
-	 * recovers from a transient failure. Failures are never stored in the
-	 * session or a transient, so the next request tries again.
+	 * A failed lookup (general or TIC) is remembered in memory for
+	 * FAILED_LOOKUP_TTL seconds (remember_failure()), so a failing address
+	 * and TIC is attempted at most once in that window: the cart asks once
+	 * per line on every calculation, and order recalculation once per item
+	 * and per coupon recalculation. After the window the lookup is retried,
+	 * so a long-running process recovers from a transient failure. Failures
+	 * are never stored in the session or a transient, so the next request
+	 * tries again; other addresses and TICs are unaffected.
 	 *
 	 * @param array $address
 	 * @param int   $tic
@@ -493,9 +509,8 @@ class ZipTax_Tax_Handler {
 
 		if ( is_wp_error( $result ) ) {
 			ZipTax_WooCommerce::log( 'API error: ' . $result->get_error_message(), 'error' );
-			if ( (int) $tic > 0 ) {
-				$this->remember_failure( $cache_key );
-			}
+			// Memory only: do not retry this lookup for FAILED_LOOKUP_TTL seconds.
+			$this->remember_failure( $cache_key );
 			return null;
 		}
 
@@ -1273,6 +1288,10 @@ class ZipTax_Tax_Handler {
 	 * expansion + WC range support like `90210...90220`), and City
 	 * (against wc_tax_rate_locations).
 	 *
+	 * While WooCommerce re-applies an order's coupons (see
+	 * prepare_coupon_order_rate()), a standard-class lookup for a line item
+	 * with a TIC code gets that item's TIC rate under the same rate ID.
+	 *
 	 * ZipTax-managed rows persisted in wc_tax_rates (kept for order
 	 * reporting) are always stripped from WooCommerce's matched rates.
 	 * They only ever apply through the explicit injection below, so a
@@ -1380,6 +1399,20 @@ class ZipTax_Tax_Handler {
 		}
 
 		$rate_pct = round( $sales_rate * 100, 4 );
+
+		// While WooCommerce re-applies an order's coupons, back tax out of a
+		// TIC product's discount at its TIC rate, like the cart does
+		// (apply_tic_rates()) and calculate_taxes() will
+		// (apply_order_item_tic_rate()).
+		$coupon_item = $context['coupon_item'] ?? null;
+		if ( $is_standard_class && ! empty( $context['coupon_discounts'] ) && $coupon_item instanceof WC_Order_Item_Product
+			&& (int) $coupon_item->get_order_id() === $context['order_id'] ) {
+			$tic = $this->get_order_item_tic_rate( $coupon_item, $context );
+			if ( null !== $tic ) {
+				ZipTax_WooCommerce::log( sprintf( 'Order #%d TIC %d: coupon discount on item %d uses rate %.4f', $context['order_id'], $tic['tic'], $coupon_item->get_id(), $tic['rate'] ) );
+				$rate_pct = round( $tic['rate'] * 100, 4 );
+			}
+		}
 
 		return array(
 			$rate_id => array(
@@ -1609,11 +1642,13 @@ class ZipTax_Tax_Handler {
 
 	/**
 	 * Clear the order context when a different order starts calculating
-	 * totals.
+	 * totals, or when the context was built for coupon discounts.
 	 *
 	 * Hooked to woocommerce_order_before_calculate_totals, so a context
 	 * left behind by a calculate_taxes() call without calculate_totals()
-	 * never carries over to another order.
+	 * never carries over to another order, and a coupon-built context (see
+	 * prepare_coupon_order_rate()) never outlives the coupon discount
+	 * calculation, even when something threw before calculate_totals().
 	 *
 	 * @param bool              $and_taxes Whether taxes will be recalculated.
 	 * @param WC_Abstract_Order $order     Order about to calculate totals.
@@ -1623,9 +1658,107 @@ class ZipTax_Tax_Handler {
 			return;
 		}
 		$order_id = ( is_object( $order ) && method_exists( $order, 'get_id' ) ) ? (int) $order->get_id() : 0;
-		if ( $order_id !== $this->order_context['order_id'] ) {
+		if ( $order_id !== $this->order_context['order_id'] || ! empty( $this->order_context['coupon_discounts'] ) ) {
 			$this->clear_order_context();
 		}
+	}
+
+	/**
+	 * Resolve the order's ZipTax rate before WooCommerce backs tax out of
+	 * its coupon discounts.
+	 *
+	 * Hooked to woocommerce_order_recalculate_coupons_coupon_object, which
+	 * fires for each coupon inside WC_Abstract_Order::recalculate_coupons()
+	 * (called by apply_coupon() and remove_coupon(): admin "Add coupon",
+	 * REST coupon_lines, programmatic calls), before set_coupon_discount_amounts()
+	 * and set_item_discount_amounts() look up the order's rates with
+	 * WC_Tax::find_rates(). Those run before calculate_taxes(), so without
+	 * this the lookups had no order context: the coupon's discount tax and,
+	 * with prices entered inclusive of tax, the discounted line totals used
+	 * the cart's rate or merchant-defined rates (often 0%). With no coupons
+	 * there are no discounts and nothing to look up.
+	 *
+	 * Runs prepare_order_rate() with no location overrides (WooCommerce uses
+	 * the saved address here) and marks the context as a coupon
+	 * recalculation for inject_tax_rate(). The context is built once per
+	 * recalculate_coupons() call: later coupons of the same call reuse it
+	 * while the order's tax location and rate address still match it
+	 * (coupon_context_matches()), otherwise it is rebuilt.
+	 * recalculate_coupons() then calls calculate_totals( true ), whose
+	 * woocommerce_order_before_calculate_totals drops the coupon-built
+	 * context (maybe_clear_order_context()), so calculate_taxes() builds
+	 * its own. When something throws in between, the marked context stays
+	 * until the next calculate_totals() or cart calculation drops it, or a
+	 * later coupon recalculation rebuilds it for a changed address.
+	 *
+	 * @param WC_Coupon|mixed   $coupon_object Coupon about to be re-applied (returned unchanged).
+	 * @param string            $coupon_code   Coupon code.
+	 * @param mixed             $coupon_item   WC_Order_Item_Coupon.
+	 * @param WC_Abstract_Order $order         Order whose coupons are re-applied.
+	 * @return WC_Coupon|mixed
+	 */
+	public function prepare_coupon_order_rate( $coupon_object, $coupon_code = '', $coupon_item = null, $order = null ) {
+		if ( ! $order instanceof WC_Order ) {
+			return $coupon_object;
+		}
+
+		// Already built for an earlier coupon of this recalculate_coupons()
+		// call, for the same order and address.
+		if ( null !== $this->order_context && ! empty( $this->order_context['coupon_discounts'] )
+			&& (int) $order->get_id() === $this->order_context['order_id']
+			&& $this->coupon_context_matches( $order ) ) {
+			return $coupon_object;
+		}
+
+		$this->prepare_order_rate( array(), $order );
+
+		if ( null !== $this->order_context ) {
+			$this->order_context['coupon_discounts'] = true;
+			$this->order_context['coupon_item']      = null;
+		}
+
+		return $coupon_object;
+	}
+
+	/**
+	 * Whether the current order context still belongs to the order's
+	 * current address: the tax location WooCommerce passes to find_rates()
+	 * (get_order_tax_location(), no overrides) and the rate address
+	 * (get_order_rate_address()) both match the ones it was built for.
+	 *
+	 * @param WC_Order $order Order whose coupons are re-applied.
+	 * @return bool
+	 */
+	private function coupon_context_matches( $order ) {
+		$location = $this->get_order_tax_location( array(), $order );
+		if ( null === $location || ! $this->location_matches( $location, $this->order_context['location'] ) ) {
+			return false;
+		}
+
+		$address = $this->get_order_rate_address( $order, $this->get_order_rate_address_type( $order ) );
+
+		return $address === $this->order_context['address'];
+	}
+
+	/**
+	 * Remember which order line item WooCommerce is discounting.
+	 *
+	 * Hooked to woocommerce_order_item_get_tax_class. Only records while
+	 * the order context is marked as a coupon recalculation (see
+	 * prepare_coupon_order_rate()). In set_coupon_discount_amounts() and
+	 * set_item_discount_amounts() WooCommerce reads each item's tax class
+	 * right before looking up its rates, so inject_tax_rate() can apply that
+	 * item's TIC rate.
+	 *
+	 * @param string $tax_class Tax class (returned unchanged).
+	 * @param mixed  $item      Order item.
+	 * @return string
+	 */
+	public function track_coupon_item( $tax_class, $item = null ) {
+		if ( null !== $this->order_context && ! empty( $this->order_context['coupon_discounts'] ) ) {
+			$this->order_context['coupon_item'] = $item instanceof WC_Order_Item_Product ? $item : null;
+		}
+		return $tax_class;
 	}
 
 	/**
@@ -1935,42 +2068,24 @@ class ZipTax_Tax_Handler {
 			return;
 		}
 
-		$item_tax_class = $item->get_tax_class();
-		if ( '' !== $item_tax_class && 'standard' !== $item_tax_class ) {
-			return;
-		}
-
 		$rate_id = $context['rate_id'];
 		$taxes   = $item->get_taxes();
 		if ( ! isset( $taxes['total'][ $rate_id ] ) ) {
 			return;
 		}
 
-		$product = $item->get_product();
-		if ( ! $product ) {
-			return;
+		$tic_info = $this->get_order_item_tic_rate( $item, $context );
+		if ( null === $tic_info ) {
+			return; // Keep the general rate.
 		}
 
-		$tic = (int) $product->get_meta( '_ziptax_tic_code' );
-		if ( $tic <= 0 ) {
-			return;
-		}
-
+		$tic        = $tic_info['tic'];
+		$tic_rate   = $tic_info['rate'];
 		$sales_rate = (float) $context['rate_data']['sales_tax_rate'];
 
 		self::$is_calculating = true;
 
 		try {
-			$tic_data = $this->get_tax_rate( $context['address'], $tic );
-			if ( ! $tic_data || ! isset( $tic_data['product_tax_rate'] ) ) {
-				return; // Keep the general rate.
-			}
-
-			$tic_rate = (float) $tic_data['product_tax_rate'];
-			if ( abs( $tic_rate - $sales_rate ) < 0.000001 ) {
-				return; // Same as general rate, no adjustment needed.
-			}
-
 			ZipTax_WooCommerce::log( sprintf( 'Order #%d TIC %d: adjusting item %d rate from %.4f to %.4f', $context['order_id'], $tic, $item->get_id(), $sales_rate, $tic_rate ) );
 
 			$tic_rates = array(
@@ -2002,6 +2117,66 @@ class ZipTax_Tax_Handler {
 			) );
 		} catch ( Throwable $e ) {
 			ZipTax_WooCommerce::log( sprintf( 'Order #%d TIC %d: adjustment failed: %s', $context['order_id'], $tic, $e->getMessage() ), 'error' );
+		} finally {
+			self::$is_calculating = false;
+		}
+	}
+
+	/**
+	 * The TIC-specific rate for an order line item in an order context.
+	 *
+	 * Shared by apply_order_item_tic_rate() and the coupon discount lookups
+	 * in inject_tax_rate(). Returns null, so the item keeps the general
+	 * rate, when the item is not in the standard tax class, its product has
+	 * no TIC code, the API lookup fails or the TIC rate equals the general
+	 * rate, or when called during another rate calculation.
+	 *
+	 * @param WC_Order_Item_Product $item    Order line item.
+	 * @param array                 $context Order context.
+	 * @return array|null Array with tic (int) and rate (float, decimal), or null.
+	 */
+	private function get_order_item_tic_rate( $item, array $context ) {
+		if ( self::$is_calculating ) {
+			return null;
+		}
+
+		$item_tax_class = $item->get_tax_class();
+		if ( '' !== $item_tax_class && 'standard' !== $item_tax_class ) {
+			return null;
+		}
+
+		$product = $item->get_product();
+		if ( ! $product ) {
+			return null;
+		}
+
+		$tic = (int) $product->get_meta( '_ziptax_tic_code' );
+		if ( $tic <= 0 ) {
+			return null;
+		}
+
+		$sales_rate = (float) $context['rate_data']['sales_tax_rate'];
+
+		self::$is_calculating = true;
+
+		try {
+			$tic_data = $this->get_tax_rate( $context['address'], $tic );
+			if ( ! $tic_data || ! isset( $tic_data['product_tax_rate'] ) ) {
+				return null;
+			}
+
+			$tic_rate = (float) $tic_data['product_tax_rate'];
+			if ( abs( $tic_rate - $sales_rate ) < 0.000001 ) {
+				return null; // Same as general rate, no adjustment needed.
+			}
+
+			return array(
+				'tic'  => $tic,
+				'rate' => $tic_rate,
+			);
+		} catch ( Throwable $e ) {
+			ZipTax_WooCommerce::log( sprintf( 'Order #%d TIC %d: rate lookup failed: %s', $context['order_id'], $tic, $e->getMessage() ), 'error' );
+			return null;
 		} finally {
 			self::$is_calculating = false;
 		}
