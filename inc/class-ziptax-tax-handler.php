@@ -29,7 +29,7 @@ class ZipTax_Tax_Handler {
 	private $current_rate_data = null;
 
 	/**
-	 * In-memory cache of all API rate lookups during this request.
+	 * In-memory cache of API rate lookups for the life of the PHP process.
 	 *
 	 * Keyed by cache key string, values are normalized API responses, or
 	 * the time (microtime( true )) a general or TIC lookup failed, which
@@ -401,7 +401,9 @@ class ZipTax_Tax_Handler {
 	 * Whether a lookup for this cache key failed less than
 	 * FAILED_LOOKUP_TTL seconds ago.
 	 *
-	 * An expired failure marker is dropped, so the caller retries.
+	 * An expired failure marker is dropped, so the caller retries. A marker
+	 * in the future (the wall clock stepped backwards after the failure)
+	 * also counts as expired, so it can never outlive the TTL.
 	 *
 	 * @param string $cache_key Key from build_cache_key().
 	 * @return bool
@@ -411,8 +413,8 @@ class ZipTax_Tax_Handler {
 			return false;
 		}
 
-		$failed_at = (float) $this->rate_memory_cache[ $cache_key ];
-		if ( microtime( true ) - $failed_at < self::FAILED_LOOKUP_TTL ) {
+		$age = microtime( true ) - (float) $this->rate_memory_cache[ $cache_key ];
+		if ( $age >= 0 && $age < self::FAILED_LOOKUP_TTL ) {
 			return true;
 		}
 
@@ -455,7 +457,7 @@ class ZipTax_Tax_Handler {
 			return null;
 		}
 
-		// In-memory cache (same page request) — works for both general and TIC lookups.
+		// In-memory cache (life of the PHP process) — works for both general and TIC lookups.
 		if ( isset( $this->rate_memory_cache[ $cache_key ] ) && is_array( $this->rate_memory_cache[ $cache_key ] ) ) {
 			ZipTax_WooCommerce::log( 'Using in-memory cached rate.' );
 			return $this->rate_memory_cache[ $cache_key ];
@@ -1687,12 +1689,15 @@ class ZipTax_Tax_Handler {
 	 * Runs prepare_order_rate() with no location overrides (WooCommerce uses
 	 * the saved address here) and marks the context as a coupon
 	 * recalculation for inject_tax_rate(). The context is built once per
-	 * recalculate_coupons() call: later coupons of the same call reuse it.
+	 * recalculate_coupons() call: later coupons of the same call reuse it
+	 * while the order's tax location and rate address still match it
+	 * (coupon_context_matches()), otherwise it is rebuilt.
 	 * recalculate_coupons() then calls calculate_totals( true ), whose
 	 * woocommerce_order_before_calculate_totals drops the coupon-built
 	 * context (maybe_clear_order_context()), so calculate_taxes() builds
-	 * its own. That hook also drops it on the next calculate_totals() when
-	 * something threw in between.
+	 * its own. When something throws in between, the marked context stays
+	 * until the next calculate_totals() or cart calculation drops it, or a
+	 * later coupon recalculation rebuilds it for a changed address.
 	 *
 	 * @param WC_Coupon|mixed   $coupon_object Coupon about to be re-applied (returned unchanged).
 	 * @param string            $coupon_code   Coupon code.
@@ -1706,9 +1711,10 @@ class ZipTax_Tax_Handler {
 		}
 
 		// Already built for an earlier coupon of this recalculate_coupons()
-		// call: the order and its address have not changed since.
+		// call, for the same order and address.
 		if ( null !== $this->order_context && ! empty( $this->order_context['coupon_discounts'] )
-			&& (int) $order->get_id() === $this->order_context['order_id'] ) {
+			&& (int) $order->get_id() === $this->order_context['order_id']
+			&& $this->coupon_context_matches( $order ) ) {
 			return $coupon_object;
 		}
 
@@ -1720,6 +1726,26 @@ class ZipTax_Tax_Handler {
 		}
 
 		return $coupon_object;
+	}
+
+	/**
+	 * Whether the current order context still belongs to the order's
+	 * current address: the tax location WooCommerce passes to find_rates()
+	 * (get_order_tax_location(), no overrides) and the rate address
+	 * (get_order_rate_address()) both match the ones it was built for.
+	 *
+	 * @param WC_Order $order Order whose coupons are re-applied.
+	 * @return bool
+	 */
+	private function coupon_context_matches( $order ) {
+		$location = $this->get_order_tax_location( array(), $order );
+		if ( null === $location || ! $this->location_matches( $location, $this->order_context['location'] ) ) {
+			return false;
+		}
+
+		$address = $this->get_order_rate_address( $order, $this->get_order_rate_address_type( $order ) );
+
+		return $address === $this->order_context['address'];
 	}
 
 	/**
