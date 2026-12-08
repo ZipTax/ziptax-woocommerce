@@ -1681,12 +1681,15 @@ class ZipTax_Tax_Handler {
 	 * Runs prepare_order_rate() with no location overrides (WooCommerce uses
 	 * the saved address here) and marks the context as a coupon
 	 * recalculation for inject_tax_rate(). The context is built once per
-	 * recalculate_coupons() call: later coupons of the same call reuse it.
+	 * recalculate_coupons() call: later coupons of the same call reuse it
+	 * while the order's tax location and rate address still match it
+	 * (coupon_context_matches()), otherwise it is rebuilt.
 	 * recalculate_coupons() then calls calculate_totals( true ), whose
 	 * woocommerce_order_before_calculate_totals drops the coupon-built
 	 * context (maybe_clear_order_context()), so calculate_taxes() builds
-	 * its own. That hook also drops it on the next calculate_totals() when
-	 * something threw in between.
+	 * its own. When something throws in between, the marked context stays
+	 * until the next calculate_totals() or cart calculation drops it, or a
+	 * later coupon recalculation rebuilds it for a changed address.
 	 *
 	 * @param WC_Coupon|mixed   $coupon_object Coupon about to be re-applied (returned unchanged).
 	 * @param string            $coupon_code   Coupon code.
@@ -1700,9 +1703,10 @@ class ZipTax_Tax_Handler {
 		}
 
 		// Already built for an earlier coupon of this recalculate_coupons()
-		// call: the order and its address have not changed since.
+		// call, for the same order and address.
 		if ( null !== $this->order_context && ! empty( $this->order_context['coupon_discounts'] )
-			&& (int) $order->get_id() === $this->order_context['order_id'] ) {
+			&& (int) $order->get_id() === $this->order_context['order_id']
+			&& $this->coupon_context_matches( $order ) ) {
 			return $coupon_object;
 		}
 
@@ -1714,6 +1718,26 @@ class ZipTax_Tax_Handler {
 		}
 
 		return $coupon_object;
+	}
+
+	/**
+	 * Whether the current order context still belongs to the order's
+	 * current address: the tax location WooCommerce passes to find_rates()
+	 * (get_order_tax_location(), no overrides) and the rate address
+	 * (get_order_rate_address()) both match the ones it was built for.
+	 *
+	 * @param WC_Order $order Order whose coupons are re-applied.
+	 * @return bool
+	 */
+	private function coupon_context_matches( $order ) {
+		$location = $this->get_order_tax_location( array(), $order );
+		if ( null === $location || ! $this->location_matches( $location, $this->order_context['location'] ) ) {
+			return false;
+		}
+
+		$address = $this->get_order_rate_address( $order, $this->get_order_rate_address_type( $order ) );
+
+		return $address === $this->order_context['address'];
 	}
 
 	/**
