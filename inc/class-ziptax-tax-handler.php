@@ -59,7 +59,8 @@ class ZipTax_Tax_Handler {
 	 * Non-standard merchant rate row that overrides the API rate for the
 	 * current customer's location, or null when no override applies.
 	 *
-	 * Computed once per request in prefetch_rate(). Keys:
+	 * Computed once per cart calculation in prefetch_rate() (via
+	 * build_rate_context()). Keys:
 	 *   - id        (int)    tax_rate_id
 	 *   - rate_pct  (float)  percentage already in WC's "rate" format
 	 *   - label     (string) tax_rate_name from the DB
@@ -77,6 +78,59 @@ class ZipTax_Tax_Handler {
 	 * @var bool
 	 */
 	private $tax_shipping = false;
+
+	/**
+	 * Rate context for the order whose taxes WooCommerce is recalculating
+	 * outside the cart (admin "Recalculate", REST, Store API or
+	 * programmatic order creation), or null when none applies.
+	 *
+	 * Stored separately from the cart state above. Order lookups at this
+	 * context's location use it; any other lookup (including order lookups
+	 * when the context was skipped or does not match) falls back to the
+	 * cart state, as before 3.3.13. Set in prepare_order_rate() and
+	 * cleared at the start of every order tax calculation, when a
+	 * different order starts calculating totals, after order totals are
+	 * calculated, and at the start of every cart calculation. Keys:
+	 *   - rate_data         (array)      normalized general API response
+	 *   - rate_id           (int|null)   plugin rate row ID, null at 0%
+	 *   - tax_shipping      (bool)       whether shipping is taxed
+	 *   - merchant_override (array|null) see $merchant_override
+	 *   - location          (array)      normalized country/state/postcode/city
+	 *                                    WooCommerce passes to find_rates() for
+	 *                                    the order; used only for matching
+	 *   - address           (array)      rate address (shipping, else billing)
+	 *                                    used for the API and TIC lookups
+	 *   - order_id          (int)        order ID, for logging
+	 *
+	 * @var array|null
+	 */
+	private $order_context = null;
+
+	/**
+	 * Order meta flag set when the "address incomplete or not saved" order
+	 * note was added, and removed once a ZipTax rate applies to the order.
+	 *
+	 * @var string
+	 */
+	const ADDRESS_NOTE_META = '_ziptax_address_note_added';
+
+	/**
+	 * WooCommerce admin order-items AJAX actions that recalculate an
+	 * order (WC_AJAX events, prefixed with "woocommerce_"). The address
+	 * note is only added during these requests.
+	 *
+	 * @var string[]
+	 */
+	const ADMIN_ORDER_AJAX_ACTIONS = array(
+		'woocommerce_calc_line_taxes',
+		'woocommerce_add_order_item',
+		'woocommerce_remove_order_item',
+		'woocommerce_add_coupon_discount',
+		'woocommerce_remove_order_coupon',
+		'woocommerce_add_order_fee',
+		'woocommerce_add_order_shipping',
+		'woocommerce_save_order_items',
+	);
 
 	/**
 	 * Guard against re-entrant calls.
@@ -116,6 +170,16 @@ class ZipTax_Tax_Handler {
 
 		// Apply TIC-specific rates per cart item.
 		add_action( 'woocommerce_after_calculate_totals', array( $this, 'apply_tic_rates' ), 20 );
+
+		// Order tax recalculation outside the cart (admin "Recalculate",
+		// REST / Store API / programmatic order creation): resolve the rate
+		// for the order's shipping address, apply TIC rates per line item,
+		// and drop the order-scoped context when it no longer applies.
+		add_action( 'woocommerce_order_before_calculate_taxes', array( $this, 'prepare_order_rate' ), 10, 2 );
+		add_action( 'woocommerce_order_item_after_calculate_taxes', array( $this, 'apply_order_item_tic_rate' ), 10, 2 );
+		add_action( 'woocommerce_order_after_calculate_totals', array( $this, 'clear_order_context' ), 10, 0 );
+		add_action( 'woocommerce_order_before_calculate_totals', array( $this, 'maybe_clear_order_context' ), 10, 2 );
+		add_action( 'woocommerce_before_calculate_totals', array( $this, 'clear_order_context' ), 1, 0 );
 
 		// Force a fresh cart recalculation on cart and checkout page loads
 		// and when the customer saves a new address. WooCommerce can serve
@@ -227,6 +291,51 @@ class ZipTax_Tax_Handler {
 		$this->current_rate_id   = null;
 		$this->tax_shipping      = false;
 		$this->merchant_override = null;
+	}
+
+	/**
+	 * Drop the order-scoped rate context.
+	 *
+	 * Hooked to woocommerce_order_after_calculate_totals and
+	 * woocommerce_before_calculate_totals (cart), and also called at the
+	 * start of every order tax calculation and from prefetch_rate().
+	 */
+	public function clear_order_context() {
+		$this->order_context = null;
+	}
+
+	/**
+	 * Normalize a location for comparison.
+	 *
+	 * Country, state and city are trimmed and uppercased with
+	 * wc_strtoupper() (multibyte-safe, the same function WooCommerce's
+	 * admin "Recalculate" applies to the posted values); the postcode
+	 * goes through wc_normalize_postcode() the same way WC_Tax::find_rates()
+	 * normalizes it, so "92618-1234", "92618 1234" and "926181234" compare
+	 * equal.
+	 *
+	 * @param array $location Array with country, state, postcode, city.
+	 * @return array Normalized country/state/postcode/city.
+	 */
+	private function normalize_location( array $location ) {
+		return array(
+			'country'  => wc_strtoupper( trim( (string) ( $location['country'] ?? '' ) ) ),
+			'state'    => wc_strtoupper( trim( (string) ( $location['state'] ?? '' ) ) ),
+			'postcode' => strtoupper( wc_normalize_postcode( wc_clean( (string) ( $location['postcode'] ?? '' ) ) ) ),
+			'city'     => wc_strtoupper( trim( wc_clean( (string) ( $location['city'] ?? '' ) ) ) ),
+		);
+	}
+
+	/**
+	 * Whether a location (e.g. woocommerce_find_rates $args) is the same
+	 * place as an already-normalized location, case-insensitively.
+	 *
+	 * @param array $location   Raw location with country/state/postcode/city.
+	 * @param array $normalized Output of normalize_location().
+	 * @return bool
+	 */
+	private function location_matches( array $location, array $normalized ) {
+		return $this->normalize_location( $location ) === $normalized;
 	}
 
 	// ------------------------------------------------------------------
@@ -346,6 +455,51 @@ class ZipTax_Tax_Handler {
 	const RATE_NAME = 'ZipTax Sales Tax';
 
 	/**
+	 * Format a postcode for storage on a ZipTax-managed rate row.
+	 *
+	 * US and Puerto Rico ZIPs are stored as `#####-####` when a ZIP+4 is
+	 * available and as `#####` when it is not, e.g. a geocoded
+	 * `92618-1234` from the API is stored as `92618-1234`, not
+	 * `926181234`. After normalizing (spaces and hyphens removed):
+	 *   - 9 digits  -> `#####-####`
+	 *   - 5 digits  -> `#####`
+	 *   - otherwise -> the first 5 digits when the value starts with 5
+	 *                  digits, else the normalized value unchanged.
+	 *
+	 * Other countries (Canada) keep the normalized, uppercase value.
+	 *
+	 * Used for both the existing-row lookup and the insert so the two
+	 * always agree. Legacy rows stored as 9 digits are not reused; the
+	 * daily orphan cleanup removes them once no order references them.
+	 *
+	 * @param string $postcode Postal / ZIP code.
+	 * @param string $country  Two-letter country code.
+	 * @return string
+	 */
+	private function format_postcode_for_storage( $postcode, $country ) {
+		$normalized = strtoupper( wc_normalize_postcode( wc_clean( (string) $postcode ) ) );
+
+		if ( ! in_array( strtoupper( (string) $country ), array( 'US', 'PR' ), true ) ) {
+			return $normalized;
+		}
+
+		if ( ctype_digit( $normalized ) ) {
+			if ( 9 === strlen( $normalized ) ) {
+				return substr( $normalized, 0, 5 ) . '-' . substr( $normalized, 5 );
+			}
+			if ( 5 === strlen( $normalized ) ) {
+				return $normalized;
+			}
+		}
+
+		if ( preg_match( '/^[0-9]{5}/', $normalized, $matches ) ) {
+			return $matches[0];
+		}
+
+		return $normalized;
+	}
+
+	/**
 	 * Find or create a per-jurisdiction WooCommerce tax rate row.
 	 *
 	 * Each unique country+state+postcode+city combination gets its own
@@ -355,7 +509,9 @@ class ZipTax_Tax_Handler {
 	 *
 	 * Postcode and city are stored in wc_tax_rate_locations. The lookup
 	 * matches by all four fields exactly so the plugin only ever updates
-	 * a row it created for the same jurisdiction.
+	 * a row it created for the same jurisdiction. The postcode is
+	 * formatted by format_postcode_for_storage() (US/PR ZIP+4 as
+	 * `#####-####`) for both the lookup and the insert.
 	 *
 	 * The rate percentage is refreshed on each request to stay current.
 	 * Orphaned rows (not referenced by any order) are cleaned up daily
@@ -375,7 +531,7 @@ class ZipTax_Tax_Handler {
 
 		$rate_pct   = round( $rate * 100, 4 );
 		$city_upper = strtoupper( wc_clean( $city ) );
-		$zip_upper  = strtoupper( wc_normalize_postcode( wc_clean( $postcode ) ) );
+		$zip_upper  = $this->format_postcode_for_storage( $postcode, $country );
 		$ship_flag  = $shipping ? 1 : 0;
 
 		// Look for an existing ZipTax-owned row matching this exact jurisdiction.
@@ -636,8 +792,10 @@ class ZipTax_Tax_Handler {
 	 *     product is genuinely assigned to that tax class — the
 	 *     merchant's configured label (e.g. "GST") is kept.
 	 *
-	 * The override is only computed during front-end cart calculation,
-	 * so strictly-admin renders (Tax settings, tax reports, order edit)
+	 * The override is only computed during front-end cart calculation
+	 * and, for the duration of an order tax recalculation, in the order
+	 * context (so the order's tax line label matches what checkout would
+	 * have stored). Other admin renders (Tax settings, tax reports)
 	 * always keep the merchant's rate name.
 	 *
 	 * @param string $label Current label (the DB tax_rate_name).
@@ -649,7 +807,15 @@ class ZipTax_Tax_Handler {
 			return __( 'Sales Tax', 'ziptax-sales-tax' );
 		}
 
-		if ( null === $this->merchant_override ) {
+		$override_ids = array();
+		if ( null !== $this->merchant_override ) {
+			$override_ids[] = $this->merchant_override['id'];
+		}
+		if ( null !== $this->order_context && ! empty( $this->order_context['merchant_override'] ) ) {
+			$override_ids[] = $this->order_context['merchant_override']['id'];
+		}
+
+		if ( empty( $override_ids ) ) {
 			return $label;
 		}
 
@@ -657,7 +823,7 @@ class ZipTax_Tax_Handler {
 			? (int) ( isset( $rate->tax_rate_id ) ? $rate->tax_rate_id : 0 )
 			: (int) $rate;
 
-		if ( $rate_id === $this->merchant_override['id'] ) {
+		if ( in_array( $rate_id, $override_ids, true ) ) {
 			return __( 'Sales Tax', 'ziptax-sales-tax' );
 		}
 
@@ -688,9 +854,15 @@ class ZipTax_Tax_Handler {
 	 * upsert never overrides merchant settings — it just keeps the
 	 * fallback row current.
 	 *
+	 * The rate resolution itself lives in build_rate_context(), shared
+	 * with order recalculation (prepare_order_rate()).
+	 *
 	 * @param WC_Cart $cart
 	 */
 	public function prefetch_rate( $cart ) {
+		// A cart calculation never uses an order's rate context.
+		$this->clear_order_context();
+
 		if ( self::$is_calculating ) {
 			return;
 		}
@@ -725,51 +897,88 @@ class ZipTax_Tax_Handler {
 
 		ZipTax_WooCommerce::log( '--- Pre-fetching tax rate ---' );
 
-		$rate_data = $this->get_tax_rate( $address, 0 );
-		if ( ! $rate_data ) {
+		$context = $this->build_rate_context( $address );
+		if ( null === $context ) {
 			$this->clear_current_rate();
 			return;
 		}
 
-		$this->current_rate_data = $rate_data;
-		$this->current_rate_id   = null;
+		$this->current_rate_data = $context['rate_data'];
+		$this->current_rate_id   = $context['rate_id'];
+		$this->tax_shipping      = $context['tax_shipping'];
+		$this->merchant_override = $context['merchant_override'];
+	}
+
+	/**
+	 * Resolve the ZipTax rate context for a supported, complete address.
+	 *
+	 * Shared by the cart (prefetch_rate()) and order recalculation
+	 * (prepare_order_rate()) so both follow the same rules:
+	 *   - general rate from get_tax_rate() (memory, session, transient
+	 *     caching),
+	 *   - shipping taxability from the plugin setting ("yes", "no", or
+	 *     the API's freight_taxable flag),
+	 *   - a location-matched non-standard merchant override row from
+	 *     find_merchant_override(),
+	 *   - the plugin's Standard Rate row for the geocoded jurisdiction,
+	 *     upserted via get_or_create_tax_rate_id() when the rate is
+	 *     positive (rate_id stays null at 0%).
+	 *
+	 * The caller checks country support and address completeness first.
+	 *
+	 * @param array $address Address with address_1, address_2, city, state, postcode, country.
+	 * @return array|null Context with rate_data, rate_id, tax_shipping and
+	 *                    merchant_override keys, or null when the API
+	 *                    lookup failed.
+	 */
+	private function build_rate_context( array $address ) {
+		$rate_data = $this->get_tax_rate( $address, 0 );
+		if ( ! $rate_data ) {
+			return null;
+		}
 
 		$sales_rate = (float) $rate_data['sales_tax_rate'];
 
 		// Determine shipping taxability.
-		$shipping_pref      = $this->get_shipping_tax_preference();
-		$this->tax_shipping = false;
+		$shipping_pref = $this->get_shipping_tax_preference();
+		$tax_shipping  = false;
 
 		if ( 'yes' === $shipping_pref ) {
-			$this->tax_shipping = true;
+			$tax_shipping = true;
 		} elseif ( 'api' === $shipping_pref ) {
-			$this->tax_shipping = ! empty( $rate_data['freight_taxable'] );
+			$tax_shipping = ! empty( $rate_data['freight_taxable'] );
 		}
 
 		// Look up a non-standard merchant override for the customer's
 		// location (Reduced rate / Zero rate / custom class). When one
 		// matches, it replaces the API rate on the standard tax line at
-		// inject time — regardless of which tax class the cart product
-		// is in.
-		$this->merchant_override = $this->find_merchant_override( $address );
-		if ( $this->merchant_override ) {
+		// inject time — regardless of which tax class the product is in.
+		$merchant_override = $this->find_merchant_override( $address );
+		if ( $merchant_override ) {
 			ZipTax_WooCommerce::log( sprintf(
 				'Merchant override row %d (%s class, %.4f%%) will replace the API rate (%.4f%%) for this lookup',
-				$this->merchant_override['id'],
-				$this->merchant_override['class'],
-				$this->merchant_override['rate_pct'],
+				$merchant_override['id'],
+				$merchant_override['class'],
+				$merchant_override['rate_pct'],
 				$sales_rate * 100
 			) );
 		}
+
+		$context = array(
+			'rate_data'         => $rate_data,
+			'rate_id'           => null,
+			'tax_shipping'      => $tax_shipping,
+			'merchant_override' => $merchant_override,
+		);
 
 		// At 0% there's nothing to inject and nothing useful to store.
 		if ( $sales_rate <= 0 ) {
 			ZipTax_WooCommerce::log( sprintf(
 				'Rate ready: %.4f%% (no row, ship_tax=%s)',
 				$sales_rate * 100,
-				$this->tax_shipping ? 'yes' : 'no'
+				$tax_shipping ? 'yes' : 'no'
 			) );
-			return;
+			return $context;
 		}
 
 		// Refresh the plugin's Standard Rate row with this lookup's result.
@@ -780,23 +989,26 @@ class ZipTax_Tax_Handler {
 		$api_city     = $rate_data['city']     ?? '';
 		$api_postcode = $rate_data['postcode'] ?? '';
 
-		$this->current_rate_id = $this->get_or_create_tax_rate_id(
+		$rate_id = $this->get_or_create_tax_rate_id(
 			$sales_rate,
 			'' !== $api_state    ? $api_state    : $address['state'],
 			'' !== $api_city     ? $api_city     : $address['city'],
 			'' !== $api_postcode ? $api_postcode : $address['postcode'],
 			$address['country'],
-			$this->tax_shipping
+			$tax_shipping
 		);
 
-		$this->ziptax_owned_rate_ids[ $this->current_rate_id ] = true;
+		$this->ziptax_owned_rate_ids[ $rate_id ] = true;
+		$context['rate_id']                      = $rate_id;
 
 		ZipTax_WooCommerce::log( sprintf(
 			'Rate ready: %.4f%% (ID %d, ship_tax=%s)',
 			$sales_rate * 100,
-			$this->current_rate_id,
-			$this->tax_shipping ? 'yes' : 'no'
+			$rate_id,
+			$tax_shipping ? 'yes' : 'no'
 		) );
+
+		return $context;
 	}
 
 	/**
@@ -952,14 +1164,21 @@ class ZipTax_Tax_Handler {
 	/**
 	 * Inject the ZipTax rate into WooCommerce's native tax rate lookup.
 	 *
+	 * Rate context: during an order tax recalculation outside the cart
+	 * (prepare_order_rate()), the order context is used when this
+	 * lookup's country/state/postcode/city match the order's tax
+	 * location (case-insensitive, normalized postcode). Every other
+	 * lookup uses the cart context from prefetch_rate(), exactly as
+	 * before. The precedence below applies to whichever context is used.
+	 *
 	 * Precedence applied per find_rates() call:
 	 *
 	 *   1. Unsupported country: merchant-defined rates only.
-	 *   2. No prefetched API data and no merchant override: merchant-
-	 *      defined rates only.
+	 *   2. No API data and no merchant override in the context:
+	 *      merchant-defined rates only.
 	 *   3. Standard class (tax_class is '' or 'standard'):
 	 *        a. If a non-standard merchant row matches the customer's
-	 *           location (computed in prefetch_rate via
+	 *           location (computed in build_rate_context() via
 	 *           find_merchant_override()), that row's rate replaces the
 	 *           API rate on this lookup. This covers the case where the
 	 *           merchant added a Reduced rate row for US/CA/92694 or a
@@ -999,9 +1218,25 @@ class ZipTax_Tax_Handler {
 		// injection below.
 		$user_rates = $this->filter_to_user_defined_rates( $matched_tax_rates );
 
-		// No prefetched API data and no precomputed override — nothing to
-		// inject; only merchant rates may apply.
-		if ( null === $this->current_rate_data && null === $this->merchant_override ) {
+		// Order recalculation context for this exact location, otherwise
+		// the cart context.
+		$context = $this->get_order_context_for( $args );
+		if ( null === $context ) {
+			$context = array(
+				'rate_data'         => $this->current_rate_data,
+				'rate_id'           => $this->current_rate_id,
+				'tax_shipping'      => $this->tax_shipping,
+				'merchant_override' => $this->merchant_override,
+			);
+		}
+
+		$rate_data         = $context['rate_data'];
+		$rate_id           = $context['rate_id'];
+		$merchant_override = $context['merchant_override'];
+
+		// No API data and no precomputed override — nothing to inject;
+		// only merchant rates may apply.
+		if ( null === $rate_data && null === $merchant_override ) {
 			return $user_rates;
 		}
 
@@ -1015,23 +1250,23 @@ class ZipTax_Tax_Handler {
 
 		// Standard class: a location-matched non-standard merchant row
 		// (Reduced rate / Zero rate / custom) replaces the API rate.
-		if ( $is_standard_class && $this->merchant_override ) {
+		if ( $is_standard_class && $merchant_override ) {
 			ZipTax_WooCommerce::log( sprintf(
 				'Standard tax line: applying merchant override row %d (%s class) at %.4f%% for %s/%s/%s/%s',
-				$this->merchant_override['id'],
-				$this->merchant_override['class'],
-				$this->merchant_override['rate_pct'],
+				$merchant_override['id'],
+				$merchant_override['class'],
+				$merchant_override['rate_pct'],
 				$args['country']  ?? '',
 				$args['state']    ?? '',
 				$args['postcode'] ?? '',
 				$args['city']     ?? ''
 			) );
 			return array(
-				$this->merchant_override['id'] => array(
-					'rate'     => $this->merchant_override['rate_pct'],
-					'label'    => $this->merchant_override['label'],
-					'shipping' => $this->merchant_override['shipping'],
-					'compound' => $this->merchant_override['compound'],
+				$merchant_override['id'] => array(
+					'rate'     => $merchant_override['rate_pct'],
+					'label'    => $merchant_override['label'],
+					'shipping' => $merchant_override['shipping'],
+					'compound' => $merchant_override['compound'],
 				),
 			);
 		}
@@ -1063,12 +1298,12 @@ class ZipTax_Tax_Handler {
 			// Fall through to the API rate injection below.
 		}
 
-		// API rate fallback. Requires a prefetched plugin row with a positive rate.
-		if ( null === $this->current_rate_id || null === $this->current_rate_data ) {
+		// API rate fallback. Requires a plugin row with a positive rate.
+		if ( null === $rate_id || null === $rate_data ) {
 			return $user_rates;
 		}
 
-		$sales_rate = (float) $this->current_rate_data['sales_tax_rate'];
+		$sales_rate = (float) $rate_data['sales_tax_rate'];
 		if ( $sales_rate <= 0 ) {
 			return $user_rates;
 		}
@@ -1076,10 +1311,10 @@ class ZipTax_Tax_Handler {
 		$rate_pct = round( $sales_rate * 100, 4 );
 
 		return array(
-			$this->current_rate_id => array(
+			$rate_id => array(
 				'rate'     => $rate_pct,
 				'label'    => __( 'Sales Tax', 'ziptax-sales-tax' ),
-				'shipping' => $this->tax_shipping ? 'yes' : 'no',
+				'shipping' => $context['tax_shipping'] ? 'yes' : 'no',
 				'compound' => 'no',
 			),
 		);
@@ -1229,6 +1464,519 @@ class ZipTax_Tax_Handler {
 
 				ZipTax_WooCommerce::log( sprintf( 'TIC adjustment: %.2f', $tax_adjustment ) );
 			}
+		} finally {
+			self::$is_calculating = false;
+		}
+	}
+
+	// ------------------------------------------------------------------
+	// Hooks: order tax recalculation outside the cart
+	// ------------------------------------------------------------------
+
+	/**
+	 * Resolve the ZipTax rate for an order before WooCommerce recalculates
+	 * its taxes.
+	 *
+	 * Fires on woocommerce_order_before_calculate_taxes, i.e. for every
+	 * WC_Abstract_Order::calculate_taxes() call: admin "Recalculate", and
+	 * calculate_totals() from REST, other plugins and the Store API (block
+	 * checkout). Without this, those lookups only had the cart's rate (or
+	 * none at all): admin, REST and other-plugin recalculations got no
+	 * ZipTax rate, and block checkout orders got the cart's rate without
+	 * the per-item TIC adjustment.
+	 *
+	 * Runs the same flow as the cart (build_rate_context()) and stores the
+	 * result as an order-scoped context with two separate addresses:
+	 *   - address:  the rate address (with street): the order's shipping
+	 *               address, or billing when the order has no shipping
+	 *               country and it is not the Store API draft order built
+	 *               from the cart (get_order_rate_address_type()). Used
+	 *               for the API lookup and TIC lookups, so block checkout
+	 *               charges the rate the cart displayed.
+	 *   - location: what WooCommerce passes to find_rates() for this order
+	 *               (get_order_tax_location()). Used only to match lookups
+	 *               to this context in inject_tax_rate() and
+	 *               apply_order_item_tic_rate().
+	 *
+	 * Skips (leaving WooCommerce's own result) when tax is disabled, the
+	 * order is a refund or has no line items, WooCommerce's tax location
+	 * is the store base (base setting or local pickup), the country is
+	 * unsupported, the address is incomplete or the posted address is not
+	 * saved (see report_unusable_order_address(): debug log, or a warning
+	 * plus a private order note during admin order-items AJAX), or the
+	 * API lookup fails. Never
+	 * throws.
+	 *
+	 * @param array             $args  Location overrides passed to calculate_taxes().
+	 * @param WC_Abstract_Order $order Order being recalculated.
+	 */
+	public function prepare_order_rate( $args, $order ) {
+		$this->clear_order_context();
+
+		if ( self::$is_calculating ) {
+			return;
+		}
+
+		if ( ! wc_tax_enabled() ) {
+			return;
+		}
+
+		// Refunds (WC_Order_Refund) are not WC_Order and keep their own taxes.
+		if ( ! $order instanceof WC_Order ) {
+			return;
+		}
+
+		if ( empty( $order->get_items() ) ) {
+			return;
+		}
+
+		try {
+			$args     = is_array( $args ) ? $args : array();
+			$location = $this->get_order_tax_location( $args, $order );
+			if ( null === $location ) {
+				return;
+			}
+
+			$rate_type = $this->get_order_rate_address_type( $order );
+			$address   = $this->get_order_rate_address( $order, $rate_type );
+
+			if ( $this->posted_location_differs_from_saved( $args, $order, $rate_type ) ) {
+				$this->report_unusable_order_address( $order, sprintf( 'Order #%d: the posted tax address differs from the saved order address; skipping ZipTax rate until the address is saved.', $order->get_id() ) );
+				return;
+			}
+
+			// A saved address in an unsupported country is not an error. An
+			// empty country means no address has been saved yet.
+			$countries_supported = $this->is_supported_country( $address['country'] )
+				&& $this->is_supported_country( (string) ( $location['country'] ?? '' ) );
+			if ( '' !== $address['country'] && ! $countries_supported ) {
+				ZipTax_WooCommerce::log( sprintf( 'Order #%d: unsupported country "%s", skipping ZipTax rate.', $order->get_id(), $address['country'] ) );
+				return;
+			}
+
+			if ( '' === $address['country'] || ! $this->is_address_complete( $address ) ) {
+				$this->report_unusable_order_address( $order, sprintf( 'Order #%d: order address incomplete, skipping ZipTax rate.', $order->get_id() ) );
+				return;
+			}
+
+			ZipTax_WooCommerce::log( sprintf( '--- Resolving tax rate for order #%d ---', $order->get_id() ) );
+
+			self::$is_calculating = true;
+			try {
+				$context = $this->build_rate_context( $address );
+			} finally {
+				self::$is_calculating = false;
+			}
+
+			if ( null === $context ) {
+				ZipTax_WooCommerce::log( sprintf( 'Order #%d: no ZipTax rate available; WooCommerce rates left as-is.', $order->get_id() ), 'warning' );
+				return;
+			}
+
+			$context['location'] = $this->normalize_location( $location );
+			$context['address']  = $address;
+			$context['order_id'] = (int) $order->get_id();
+
+			$this->order_context = $context;
+
+			// A rate applied, so a later address problem is reported again.
+			if ( $order->get_id() && $order->get_meta( self::ADDRESS_NOTE_META ) ) {
+				$order->delete_meta_data( self::ADDRESS_NOTE_META );
+				$order->save_meta_data();
+			}
+		} catch ( Throwable $e ) {
+			$this->order_context = null;
+			ZipTax_WooCommerce::log( sprintf( 'Order #%d: rate lookup failed: %s', $order->get_id(), $e->getMessage() ), 'error' );
+		}
+	}
+
+	/**
+	 * Clear the order context when a different order starts calculating
+	 * totals.
+	 *
+	 * Hooked to woocommerce_order_before_calculate_totals, so a context
+	 * left behind by a calculate_taxes() call without calculate_totals()
+	 * never carries over to another order.
+	 *
+	 * @param bool              $and_taxes Whether taxes will be recalculated.
+	 * @param WC_Abstract_Order $order     Order about to calculate totals.
+	 */
+	public function maybe_clear_order_context( $and_taxes, $order ) {
+		if ( null === $this->order_context ) {
+			return;
+		}
+		$order_id = ( is_object( $order ) && method_exists( $order, 'get_id' ) ) ? (int) $order->get_id() : 0;
+		if ( $order_id !== $this->order_context['order_id'] ) {
+			$this->clear_order_context();
+		}
+	}
+
+	/**
+	 * Which stored address WooCommerce taxes the order on: "billing" or
+	 * "shipping" per woocommerce_tax_based_on, with shipping falling back
+	 * to billing when the order has no shipping country. Returns "base"
+	 * for the base setting.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return string
+	 */
+	private function get_wc_tax_address_type( $order ) {
+		$tax_based_on = get_option( 'woocommerce_tax_based_on' );
+
+		if ( 'shipping' === $tax_based_on && ! $order->get_shipping_country() ) {
+			$tax_based_on = 'billing';
+		}
+
+		if ( 'base' === $tax_based_on ) {
+			return 'base';
+		}
+
+		return 'billing' === $tax_based_on ? 'billing' : 'shipping';
+	}
+
+	/**
+	 * Read an order's stored billing or shipping location fields.
+	 *
+	 * @param WC_Order $order Order.
+	 * @param string   $type  "billing" or "shipping".
+	 * @return array Country, state, postcode, city.
+	 */
+	private function get_order_stored_location( $order, $type ) {
+		return array(
+			'country'  => (string) $order->{"get_{$type}_country"}(),
+			'state'    => (string) $order->{"get_{$type}_state"}(),
+			'postcode' => (string) $order->{"get_{$type}_postcode"}(),
+			'city'     => (string) $order->{"get_{$type}_city"}(),
+		);
+	}
+
+	/**
+	 * The location WooCommerce will pass to find_rates() for this order,
+	 * computed the way WC_Abstract_Order::get_tax_location() does:
+	 *
+	 *   - `woocommerce_tax_based_on` = billing or shipping; shipping falls
+	 *     back to billing when the order has no shipping country.
+	 *   - Country/state/postcode/city overrides in $args win (admin
+	 *     "Recalculate" posts the values from the order screen).
+	 *   - The result passes through `woocommerce_order_get_tax_location`
+	 *     like WooCommerce's own location does (the Store API uses it to
+	 *     return the customer's taxable address).
+	 *
+	 * Returns null (and logs) when the location resolves to the store
+	 * base: the base setting, a local pickup shipping method (filters
+	 * `woocommerce_apply_base_tax_for_local_pickup` and
+	 * `woocommerce_local_pickup_methods`), or an empty country. Those
+	 * orders keep WooCommerce's own result and the store address is never
+	 * geocoded.
+	 *
+	 * Only used to match lookups to the order context; the rate itself
+	 * comes from get_order_rate_address().
+	 *
+	 * @param array    $args  Location overrides passed to calculate_taxes().
+	 * @param WC_Order $order Order.
+	 * @return array|null Country, state, postcode, city, or null for the store base.
+	 */
+	private function get_order_tax_location( array $args, $order ) {
+		$type = $this->get_wc_tax_address_type( $order );
+
+		if ( 'base' === $type ) {
+			ZipTax_WooCommerce::log( sprintf( 'Order #%d: taxes are based on the store base address, skipping ZipTax rate.', $order->get_id() ) );
+			return null;
+		}
+
+		if ( true === apply_filters( 'woocommerce_apply_base_tax_for_local_pickup', true ) ) {
+			$local_pickup_methods = (array) apply_filters( 'woocommerce_local_pickup_methods', array( 'legacy_local_pickup', 'local_pickup' ) );
+			foreach ( $order->get_shipping_methods() as $shipping_item ) {
+				if ( in_array( $shipping_item->get_method_id(), $local_pickup_methods, true ) ) {
+					ZipTax_WooCommerce::log( sprintf( 'Order #%d: local pickup uses the store base address, skipping ZipTax rate.', $order->get_id() ) );
+					return null;
+				}
+			}
+		}
+
+		$stored   = $this->get_order_stored_location( $order, $type );
+		$location = wp_parse_args( array_intersect_key( $args, $stored ), $stored );
+
+		if ( empty( $location['country'] ) ) {
+			ZipTax_WooCommerce::log( sprintf( 'Order #%d: no tax country, WooCommerce uses the store base address; skipping ZipTax rate.', $order->get_id() ) );
+			return null;
+		}
+
+		/** This filter is documented in WooCommerce: WC_Abstract_Order::get_tax_location(). */
+		$location = apply_filters( 'woocommerce_order_get_tax_location', $location, $order );
+
+		return is_array( $location ) ? $location : null;
+	}
+
+	/**
+	 * Which stored address the order's ZipTax rate is looked up for:
+	 * "shipping" when the order has a shipping country, otherwise
+	 * "billing".
+	 *
+	 * Exception: the Store API (block checkout) draft order built from
+	 * the current cart (is_store_api_cart_order()) follows the cart's
+	 * rule exactly. The cart uses the shipping address only and has no
+	 * billing fallback (get_customer_address()), so that order uses
+	 * "shipping" even when it is empty; with no shipping country it then
+	 * gets no ZipTax rate, matching the cart. Every other order (admin,
+	 * REST, other plugins, order-pay for existing orders) keeps the
+	 * billing fallback.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return string "shipping" or "billing".
+	 */
+	private function get_order_rate_address_type( $order ) {
+		if ( $order->get_shipping_country() || $this->is_store_api_cart_order( $order ) ) {
+			return 'shipping';
+		}
+		return 'billing';
+	}
+
+	/**
+	 * Whether the order is the Store API draft order built from the
+	 * current cart: the session's `store_api_draft_order` ID, or an order
+	 * created via "store-api" that is still in the `checkout-draft`
+	 * status (both set by WooCommerce's Store API since before 8.0).
+	 *
+	 * @param WC_Order $order Order.
+	 * @return bool
+	 */
+	private function is_store_api_cart_order( $order ) {
+		$order_id = (int) $order->get_id();
+
+		if ( $order_id && function_exists( 'WC' ) && WC()->session && (int) WC()->session->get( 'store_api_draft_order', 0 ) === $order_id ) {
+			return true;
+		}
+
+		return 'store-api' === $order->get_created_via() && $order->has_status( 'checkout-draft' );
+	}
+
+	/**
+	 * The address the order's ZipTax rate is looked up for, including the
+	 * street lines for geocoding. See get_order_rate_address_type().
+	 *
+	 * @param WC_Order $order Order.
+	 * @param string   $type  "shipping" or "billing".
+	 * @return array Address with address_1, address_2, city, state, postcode, country.
+	 */
+	private function get_order_rate_address( $order, $type ) {
+		return array(
+			'address_1' => (string) $order->{"get_{$type}_address_1"}(),
+			'address_2' => (string) $order->{"get_{$type}_address_2"}(),
+			'city'      => (string) $order->{"get_{$type}_city"}(),
+			'state'     => (string) $order->{"get_{$type}_state"}(),
+			'postcode'  => (string) $order->{"get_{$type}_postcode"}(),
+			'country'   => strtoupper( (string) $order->{"get_{$type}_country"}() ),
+		);
+	}
+
+	/**
+	 * Whether calculate_taxes() was given a location (admin "Recalculate"
+	 * posts the order screen's country/state/postcode/city) that differs
+	 * from the saved address the rate is looked up for, e.g. a new order
+	 * whose address has not been saved yet. The saved street lines would
+	 * not belong to that location, so no rate is resolved.
+	 *
+	 * The posted values are the fields of the address WooCommerce taxes
+	 * on (billing on a billing-based store). They are only compared when
+	 * that is also the rate address; otherwise the rate uses the saved
+	 * rate address as-is and the posted values are not compared.
+	 *
+	 * @param array    $args      Location overrides passed to calculate_taxes().
+	 * @param WC_Order $order     Order.
+	 * @param string   $rate_type Rate address type, see get_order_rate_address_type().
+	 * @return bool
+	 */
+	private function posted_location_differs_from_saved( array $args, $order, $rate_type ) {
+		$posted = array_intersect_key( $args, array_flip( array( 'country', 'state', 'postcode', 'city' ) ) );
+		if ( empty( $posted ) ) {
+			return false;
+		}
+
+		$type = $this->get_wc_tax_address_type( $order );
+		if ( 'base' === $type ) {
+			return false;
+		}
+
+		if ( $type !== $rate_type ) {
+			ZipTax_WooCommerce::log( sprintf( 'Order #%d: rate uses the saved %s address; posted %s values not compared.', $order->get_id(), $rate_type, $type ) );
+			return false;
+		}
+
+		$stored = $this->get_order_stored_location( $order, $type );
+
+		return ! $this->location_matches( wp_parse_args( $posted, $stored ), $this->normalize_location( $stored ) );
+	}
+
+	/**
+	 * Report that the order's address cannot be used for a ZipTax rate.
+	 *
+	 * During WooCommerce's admin order-items AJAX (see
+	 * is_admin_order_recalculation()) it logs at warning level and adds a
+	 * private order note telling the merchant to save the address and
+	 * recalculate. The note is added once, tracked with the
+	 * ADDRESS_NOTE_META order meta flag, which prepare_order_rate()
+	 * removes when a ZipTax rate later applies. Everywhere else (Store
+	 * API / block checkout hydration, REST, cron) it only logs at debug
+	 * level.
+	 *
+	 * @param WC_Order $order       Order.
+	 * @param string   $log_message Message for the log.
+	 */
+	private function report_unusable_order_address( $order, $log_message ) {
+		if ( ! $this->is_admin_order_recalculation() || ! $order->get_id() ) {
+			ZipTax_WooCommerce::log( $log_message );
+			return;
+		}
+
+		ZipTax_WooCommerce::log( $log_message, 'warning' );
+
+		if ( $order->get_meta( self::ADDRESS_NOTE_META ) ) {
+			return;
+		}
+
+		$order->add_order_note( __( 'ZipTax could not calculate sales tax because the order address is incomplete or not saved. Save the order address, then click Recalculate.', 'ziptax-sales-tax' ) );
+		$order->update_meta_data( self::ADDRESS_NOTE_META, 'yes' );
+		$order->save_meta_data();
+	}
+
+	/**
+	 * Whether this request is a merchant recalculating an order from the
+	 * order edit screen: an admin request (not REST) by a user who can
+	 * edit orders, running one of WooCommerce's order-items AJAX actions
+	 * (ADMIN_ORDER_AJAX_ACTIONS). Front-end wc-ajax and Action Scheduler
+	 * runs never qualify.
+	 *
+	 * @return bool
+	 */
+	private function is_admin_order_recalculation() {
+		if ( ! is_admin() || ( defined( 'REST_REQUEST' ) && REST_REQUEST ) ) {
+			return false;
+		}
+
+		if ( ! current_user_can( 'edit_shop_orders' ) ) {
+			return false;
+		}
+
+		// WooCommerce verified the nonce before running the action.
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended
+		$action = isset( $_REQUEST['action'] ) ? sanitize_key( wp_unslash( $_REQUEST['action'] ) ) : '';
+
+		return in_array( $action, self::ADMIN_ORDER_AJAX_ACTIONS, true );
+	}
+
+	/**
+	 * Return the order context when a tax lookup is for its location.
+	 *
+	 * Returns null otherwise; callers then fall back to the cart state
+	 * (inject_tax_rate()) or do nothing (apply_order_item_tic_rate()).
+	 *
+	 * @param mixed $args woocommerce_find_rates / item location arguments.
+	 * @return array|null
+	 */
+	private function get_order_context_for( $args ) {
+		if ( null === $this->order_context || ! is_array( $args ) ) {
+			return null;
+		}
+		if ( ! $this->location_matches( $args, $this->order_context['location'] ) ) {
+			return null;
+		}
+		return $this->order_context;
+	}
+
+	/**
+	 * Apply a TIC-specific rate to an order line item after WooCommerce
+	 * calculated its taxes.
+	 *
+	 * Order counterpart of apply_tic_rates(), with the same rules: only
+	 * product items in the standard tax class whose taxes were keyed by
+	 * the order context's ZipTax rate ID are adjusted, so items taxed by a
+	 * merchant row (override or class-specific) are left alone. When the
+	 * product has a TIC code and the API returns a different
+	 * product_tax_rate, the item's total and subtotal taxes are
+	 * recalculated at that rate with WC_Tax::calc_tax(), rounded per line
+	 * with wc_round_tax_total() like the cart, keyed by the same rate ID. update_taxes() then sums them into the order tax lines.
+	 *
+	 * On API failure the item keeps the general rate.
+	 *
+	 * @param WC_Order_Item $item              Item whose taxes were just calculated.
+	 * @param array         $calculate_tax_for Location the taxes were calculated for.
+	 */
+	public function apply_order_item_tic_rate( $item, $calculate_tax_for ) {
+		if ( self::$is_calculating || null === $this->order_context ) {
+			return;
+		}
+
+		if ( ! $item instanceof WC_Order_Item_Product ) {
+			return;
+		}
+
+		$context = $this->get_order_context_for( $calculate_tax_for );
+		if ( null === $context || null === $context['rate_id'] ) {
+			return;
+		}
+
+		$item_tax_class = $item->get_tax_class();
+		if ( '' !== $item_tax_class && 'standard' !== $item_tax_class ) {
+			return;
+		}
+
+		$rate_id = $context['rate_id'];
+		$taxes   = $item->get_taxes();
+		if ( ! isset( $taxes['total'][ $rate_id ] ) ) {
+			return;
+		}
+
+		$product = $item->get_product();
+		if ( ! $product ) {
+			return;
+		}
+
+		$tic = (int) $product->get_meta( '_ziptax_tic_code' );
+		if ( $tic <= 0 ) {
+			return;
+		}
+
+		$sales_rate = (float) $context['rate_data']['sales_tax_rate'];
+
+		self::$is_calculating = true;
+
+		try {
+			$tic_data = $this->get_tax_rate( $context['address'], $tic );
+			if ( ! $tic_data || ! isset( $tic_data['product_tax_rate'] ) ) {
+				return; // Keep the general rate.
+			}
+
+			$tic_rate = (float) $tic_data['product_tax_rate'];
+			if ( abs( $tic_rate - $sales_rate ) < 0.000001 ) {
+				return; // Same as general rate, no adjustment needed.
+			}
+
+			ZipTax_WooCommerce::log( sprintf( 'Order #%d TIC %d: adjusting item %d rate from %.4f to %.4f', $context['order_id'], $tic, $item->get_id(), $sales_rate, $tic_rate ) );
+
+			$tic_rates = array(
+				$rate_id => array(
+					'rate'     => round( $tic_rate * 100, 4 ),
+					'label'    => __( 'Sales Tax', 'ziptax-sales-tax' ),
+					'shipping' => $context['tax_shipping'] ? 'yes' : 'no',
+					'compound' => 'no',
+				),
+			);
+
+			// Round per line like the cart's apply_tic_rates() does
+			// (wc_round_tax_total). With "round tax at subtotal" off (the
+			// default) block checkout orders then match the cart exactly.
+			// With it on, the cart can differ from the order by a few cents
+			// when it has TIC items, growing with the number of TIC items:
+			// the cart applies its TIC delta to a subtotal-rounded total,
+			// while the order sums unrounded non-TIC lines and these
+			// rounded TIC lines and rounds once. The order is the correct tax.
+			$item->set_taxes( array(
+				'total'    => array_map( 'wc_round_tax_total', WC_Tax::calc_tax( $item->get_total(), $tic_rates, false ) ),
+				'subtotal' => array_map( 'wc_round_tax_total', WC_Tax::calc_tax( $item->get_subtotal(), $tic_rates, false ) ),
+			) );
+		} catch ( Throwable $e ) {
+			ZipTax_WooCommerce::log( sprintf( 'Order #%d TIC %d: adjustment failed: %s', $context['order_id'], $tic, $e->getMessage() ), 'error' );
 		} finally {
 			self::$is_calculating = false;
 		}
