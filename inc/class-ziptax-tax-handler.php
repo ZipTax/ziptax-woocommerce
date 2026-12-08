@@ -731,12 +731,13 @@ class ZipTax_Tax_Handler {
 		// pending, draft, and admin-created orders count immediately.
 		$referenced_clause =
 			"tr.tax_rate_id NOT IN (
-				SELECT DISTINCT CAST( oim.meta_value AS UNSIGNED )
+				SELECT CAST( oim.meta_value AS UNSIGNED )
 				FROM {$wpdb->prefix}woocommerce_order_items oi
 				INNER JOIN {$wpdb->prefix}woocommerce_order_itemmeta oim
 				    ON oi.order_item_id = oim.order_item_id
 				WHERE oi.order_item_type = 'tax'
 				  AND oim.meta_key = 'rate_id'
+				  AND oim.meta_value IS NOT NULL
 			)";
 
 		// HPOS: also keep rows the wc_order_tax_lookup Analytics table still
