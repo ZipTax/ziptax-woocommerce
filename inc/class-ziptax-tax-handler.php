@@ -32,7 +32,7 @@ class ZipTax_Tax_Handler {
 	 * In-memory cache of all API rate lookups during this request.
 	 *
 	 * Keyed by cache key string, values are normalized API responses, or
-	 * false for a TIC lookup that failed earlier in this request (see
+	 * false for a lookup that failed earlier in this request (see
 	 * get_tax_rate()).
 	 *
 	 * @var array
@@ -92,7 +92,8 @@ class ZipTax_Tax_Handler {
 	 * cart state, as before 3.3.13. Set in prepare_order_rate() (also
 	 * called from prepare_coupon_order_rate()) and
 	 * cleared at the start of every order tax calculation, when a
-	 * different order starts calculating totals, after order totals are
+	 * different order (or, for a coupon-built context, any order) starts
+	 * calculating totals, after order totals are
 	 * calculated, and at the start of every cart calculation. Keys:
 	 *   - rate_data         (array)      normalized general API response
 	 *   - rate_id           (int|null)   plugin rate row ID, null at 0%
@@ -383,11 +384,12 @@ class ZipTax_Tax_Handler {
 	/**
 	 * Fetch the tax rate with three-tier caching (memory, session, transient).
 	 *
-	 * A failed TIC lookup (tic > 0) is remembered in memory for the rest of
-	 * the request only, so each TIC and address is attempted at most once
+	 * A failed lookup (general or TIC) is remembered in memory for the rest
+	 * of the request only, so each address and TIC is attempted at most once
 	 * per request: the cart asks once per line on every calculation, and
-	 * order recalculation once per item. Failures are never stored in the
-	 * session or a transient, so the next request tries again.
+	 * order recalculation once per item and per coupon recalculation.
+	 * Failures are never stored in the session or a transient, so the next
+	 * request tries again; other addresses and TICs are unaffected.
 	 *
 	 * @param array $address
 	 * @param int   $tic
@@ -396,7 +398,7 @@ class ZipTax_Tax_Handler {
 	private function get_tax_rate( array $address, $tic = 0 ) {
 		$cache_key = $this->build_cache_key( $address, $tic );
 
-		// TIC lookup that already failed in this request.
+		// Lookup that already failed in this request.
 		if ( array_key_exists( $cache_key, $this->rate_memory_cache ) && false === $this->rate_memory_cache[ $cache_key ] ) {
 			return null;
 		}
@@ -453,10 +455,8 @@ class ZipTax_Tax_Handler {
 
 		if ( is_wp_error( $result ) ) {
 			ZipTax_WooCommerce::log( 'API error: ' . $result->get_error_message(), 'error' );
-			if ( (int) $tic > 0 ) {
-				// Memory only: do not retry this TIC for the rest of the request.
-				$this->rate_memory_cache[ $cache_key ] = false;
-			}
+			// Memory only: do not retry this lookup for the rest of the request.
+			$this->rate_memory_cache[ $cache_key ] = false;
 			return null;
 		}
 
@@ -1588,11 +1588,13 @@ class ZipTax_Tax_Handler {
 
 	/**
 	 * Clear the order context when a different order starts calculating
-	 * totals.
+	 * totals, or when the context was built for coupon discounts.
 	 *
 	 * Hooked to woocommerce_order_before_calculate_totals, so a context
 	 * left behind by a calculate_taxes() call without calculate_totals()
-	 * never carries over to another order.
+	 * never carries over to another order, and a coupon-built context (see
+	 * prepare_coupon_order_rate()) never outlives the coupon discount
+	 * calculation, even when something threw before calculate_totals().
 	 *
 	 * @param bool              $and_taxes Whether taxes will be recalculated.
 	 * @param WC_Abstract_Order $order     Order about to calculate totals.
@@ -1602,7 +1604,7 @@ class ZipTax_Tax_Handler {
 			return;
 		}
 		$order_id = ( is_object( $order ) && method_exists( $order, 'get_id' ) ) ? (int) $order->get_id() : 0;
-		if ( $order_id !== $this->order_context['order_id'] ) {
+		if ( $order_id !== $this->order_context['order_id'] || ! empty( $this->order_context['coupon_discounts'] ) ) {
 			$this->clear_order_context();
 		}
 	}
@@ -1624,10 +1626,13 @@ class ZipTax_Tax_Handler {
 	 *
 	 * Runs prepare_order_rate() with no location overrides (WooCommerce uses
 	 * the saved address here) and marks the context as a coupon
-	 * recalculation for inject_tax_rate(). The mark ends with the context:
+	 * recalculation for inject_tax_rate(). The context is built once per
+	 * recalculate_coupons() call: later coupons of the same call reuse it.
 	 * recalculate_coupons() then calls calculate_totals( true ), whose
-	 * calculate_taxes() rebuilds the context without it and whose
-	 * woocommerce_order_after_calculate_totals clears it.
+	 * woocommerce_order_before_calculate_totals drops the coupon-built
+	 * context (maybe_clear_order_context()), so calculate_taxes() builds
+	 * its own. That hook also drops it on the next calculate_totals() when
+	 * something threw in between.
 	 *
 	 * @param WC_Coupon|mixed   $coupon_object Coupon about to be re-applied (returned unchanged).
 	 * @param string            $coupon_code   Coupon code.
@@ -1637,6 +1642,13 @@ class ZipTax_Tax_Handler {
 	 */
 	public function prepare_coupon_order_rate( $coupon_object, $coupon_code = '', $coupon_item = null, $order = null ) {
 		if ( ! $order instanceof WC_Order ) {
+			return $coupon_object;
+		}
+
+		// Already built for an earlier coupon of this recalculate_coupons()
+		// call: the order and its address have not changed since.
+		if ( null !== $this->order_context && ! empty( $this->order_context['coupon_discounts'] )
+			&& (int) $order->get_id() === $this->order_context['order_id'] ) {
 			return $coupon_object;
 		}
 
