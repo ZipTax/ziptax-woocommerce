@@ -726,22 +726,30 @@ class ZipTax_Tax_Handler {
 	public static function delete_orphaned_rate_rows() {
 		global $wpdb;
 
-		// Build the subquery for rate IDs still referenced by orders.
-		// Branch based on whether HPOS (Custom Order Tables) is active.
+		// A row is referenced when any order's tax line item points at it.
+		// Order items and their meta live in woocommerce_order_items and
+		// woocommerce_order_itemmeta under both legacy post storage and
+		// HPOS, and are written in the same request as the order, so
+		// pending, draft, and admin-created orders count immediately.
+		$referenced_clause =
+			"tr.tax_rate_id NOT IN (
+				SELECT CAST( oim.meta_value AS UNSIGNED )
+				FROM {$wpdb->prefix}woocommerce_order_items oi
+				INNER JOIN {$wpdb->prefix}woocommerce_order_itemmeta oim
+				    ON oi.order_item_id = oim.order_item_id
+				WHERE oi.order_item_type = 'tax'
+				  AND oim.meta_key = 'rate_id'
+				  AND oim.meta_value IS NOT NULL
+			)";
+
+		// HPOS: also keep rows the wc_order_tax_lookup Analytics table still
+		// references. That table is filled asynchronously, so it can only
+		// add rows to keep, never decide on its own that a row is unused.
 		if ( class_exists( '\Automattic\WooCommerce\Utilities\OrderUtil' )
 			&& \Automattic\WooCommerce\Utilities\OrderUtil::custom_orders_table_usage_is_enabled()
 		) {
-			// HPOS: use the wc_order_tax_lookup table which stores rate_id directly.
-			$referenced_subquery = "SELECT DISTINCT tax_rate_id FROM {$wpdb->prefix}wc_order_tax_lookup";
-		} else {
-			// Legacy: rate_id is stored as meta_value in order item meta.
-			$referenced_subquery =
-				"SELECT DISTINCT CAST( oim.meta_value AS UNSIGNED )
-				 FROM {$wpdb->prefix}woocommerce_order_items oi
-				 INNER JOIN {$wpdb->prefix}woocommerce_order_itemmeta oim
-				     ON oi.order_item_id = oim.order_item_id
-				 WHERE oi.order_item_type = 'tax'
-				   AND oim.meta_key = 'rate_id'";
+			$referenced_clause .=
+				" AND tr.tax_rate_id NOT IN ( SELECT tax_rate_id FROM {$wpdb->prefix}wc_order_tax_lookup )";
 		}
 
 		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
@@ -752,14 +760,14 @@ class ZipTax_Tax_Handler {
 			 INNER JOIN {$wpdb->prefix}woocommerce_tax_rates tr
 			     ON loc.tax_rate_id = tr.tax_rate_id
 			 WHERE tr.tax_rate_name = %s
-			   AND tr.tax_rate_id NOT IN ( {$referenced_subquery} )",
+			   AND {$referenced_clause}",
 			self::RATE_NAME
 		) );
 
 		$deleted = $wpdb->query( $wpdb->prepare(
 			"DELETE tr FROM {$wpdb->prefix}woocommerce_tax_rates tr
 			 WHERE tr.tax_rate_name = %s
-			   AND tr.tax_rate_id NOT IN ( {$referenced_subquery} )",
+			   AND {$referenced_clause}",
 			self::RATE_NAME
 		) );
 		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
