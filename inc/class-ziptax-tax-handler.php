@@ -32,8 +32,12 @@ class ZipTax_Tax_Handler {
 	 * In-memory cache of all API rate lookups during this request.
 	 *
 	 * Keyed by cache key string, values are normalized API responses, or
-	 * false for a TIC lookup that failed earlier in this request (see
-	 * get_tax_rate()).
+	 * the time (microtime( true )) a TIC lookup failed, which counts for
+	 * FAILED_LOOKUP_TTL seconds (see is_recent_failure()).
+	 *
+	 * The handler is a singleton, so this lives for the whole PHP process:
+	 * one page request, or a whole REST batch, Action Scheduler run or
+	 * WP-CLI loop.
 	 *
 	 * @var array
 	 */
@@ -159,6 +163,18 @@ class ZipTax_Tax_Handler {
 	 * @var string
 	 */
 	const CLEANUP_CRON_HOOK = 'ziptax_cleanup_orphaned_rates';
+
+	/**
+	 * Seconds a failed lookup is remembered in memory before it is retried.
+	 *
+	 * Long enough that one page request, or one cart calculation per line,
+	 * does not retry a failing lookup; short enough that a long-running
+	 * process (REST batch, Action Scheduler, WP-CLI) recovers from a
+	 * transient failure.
+	 *
+	 * @var int
+	 */
+	const FAILED_LOOKUP_TTL = 60;
 
 	/**
 	 * Constructor — register WooCommerce hooks.
@@ -367,12 +383,48 @@ class ZipTax_Tax_Handler {
 	}
 
 	/**
+	 * Whether a lookup for this cache key failed less than
+	 * FAILED_LOOKUP_TTL seconds ago.
+	 *
+	 * An expired failure marker is dropped, so the caller retries.
+	 *
+	 * @param string $cache_key Key from build_cache_key().
+	 * @return bool
+	 */
+	private function is_recent_failure( $cache_key ) {
+		if ( ! isset( $this->rate_memory_cache[ $cache_key ] ) || is_array( $this->rate_memory_cache[ $cache_key ] ) ) {
+			return false;
+		}
+
+		$failed_at = (float) $this->rate_memory_cache[ $cache_key ];
+		if ( microtime( true ) - $failed_at < self::FAILED_LOOKUP_TTL ) {
+			return true;
+		}
+
+		unset( $this->rate_memory_cache[ $cache_key ] );
+		return false;
+	}
+
+	/**
+	 * Remember in memory that a lookup for this cache key just failed.
+	 *
+	 * Memory only: never written to the session or a transient.
+	 *
+	 * @param string $cache_key Key from build_cache_key().
+	 */
+	private function remember_failure( $cache_key ) {
+		$this->rate_memory_cache[ $cache_key ] = microtime( true );
+	}
+
+	/**
 	 * Fetch the tax rate with three-tier caching (memory, session, transient).
 	 *
-	 * A failed TIC lookup (tic > 0) is remembered in memory for the rest of
-	 * the request only, so each TIC and address is attempted at most once
-	 * per request: the cart asks once per line on every calculation, and
-	 * order recalculation once per item. Failures are never stored in the
+	 * A failed TIC lookup (tic > 0) is remembered in memory for
+	 * FAILED_LOOKUP_TTL seconds (remember_failure()), so a failing TIC and
+	 * address is attempted at most once in that window: the cart asks once
+	 * per line on every calculation, and order recalculation once per item.
+	 * After the window the lookup is retried, so a long-running process
+	 * recovers from a transient failure. Failures are never stored in the
 	 * session or a transient, so the next request tries again.
 	 *
 	 * @param array $address
@@ -382,13 +434,13 @@ class ZipTax_Tax_Handler {
 	private function get_tax_rate( array $address, $tic = 0 ) {
 		$cache_key = $this->build_cache_key( $address, $tic );
 
-		// TIC lookup that already failed in this request.
-		if ( array_key_exists( $cache_key, $this->rate_memory_cache ) && false === $this->rate_memory_cache[ $cache_key ] ) {
+		// Lookup that failed less than FAILED_LOOKUP_TTL seconds ago.
+		if ( $this->is_recent_failure( $cache_key ) ) {
 			return null;
 		}
 
 		// In-memory cache (same page request) — works for both general and TIC lookups.
-		if ( isset( $this->rate_memory_cache[ $cache_key ] ) ) {
+		if ( isset( $this->rate_memory_cache[ $cache_key ] ) && is_array( $this->rate_memory_cache[ $cache_key ] ) ) {
 			ZipTax_WooCommerce::log( 'Using in-memory cached rate.' );
 			return $this->rate_memory_cache[ $cache_key ];
 		}
@@ -440,8 +492,7 @@ class ZipTax_Tax_Handler {
 		if ( is_wp_error( $result ) ) {
 			ZipTax_WooCommerce::log( 'API error: ' . $result->get_error_message(), 'error' );
 			if ( (int) $tic > 0 ) {
-				// Memory only: do not retry this TIC for the rest of the request.
-				$this->rate_memory_cache[ $cache_key ] = false;
+				$this->remember_failure( $cache_key );
 			}
 			return null;
 		}
